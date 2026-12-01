@@ -1,0 +1,2913 @@
+diff --git a/.gitignore b/.gitignore
+index ba3f8544c9e206f339139080b549644987d7e081..a65a9dd9b7bc8e22c3079cd2435f63ef9767eac1 100644
+GIT binary patch
+literal 291
+zcmZ{f!D>Vy3`O_(3Sl;FVe}u$Y)cF814LrR7qI4`amxGqrncK|ye7Ff9xv`j2enKM
+znFch;6h9@;N+SSV-0S3;olHHZLgt~X`*G?n4Prb_Ot@2w0baZn@Syex;Q!<}m4?RU
+zS;394lMWYL6-?Ekv^y8@mRg5jZQJ#$2JmJ?)qN3{-EvPg^+L~PC}rM3d*a5egdy0I
+oGG2A6^y|+s{5!4E)1rCb41_XU1pIA_n_bA@2il|d3(jQ5ZzhIdivR!s
+
+literal 110
+zcmezWPmdv$A&;SqftP^`Nar)80QvC@xnNc)Lk^Hv%%BgJjR%SsFjO)mGb93W23TD@
+WRIUta3PdH$Og*6fe6ac)un7RM<P$pp
+
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..bada11a
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,54 @@
++# ⊕ Socratic AI Tutor
++
++React + Supabase frontend → FastAPI backend → your fine-tuned Llama 3.1 running in Ollama.
++
++```
++frontend/   React (Vite) UI, Supabase auth + session history
++backend/    FastAPI server (backend_main.py) that talks to Ollama
++training/   dataset.jsonl, Colab fine-tuning notebook, Modelfile for Ollama
++supabase/   schema.sql — table + row-level-security for saved sessions
++```
++
++## Run it (3 terminals)
++
++**1. Ollama + model** (once)
++```bash
++# Fine-tune in Colab (training/Socratic_Tutor_Finetune.ipynb), download unsloth.Q4_K_M.gguf, then:
++mkdir -p training/socratic-tutor-gguf   # put the .gguf in here
++ollama create socratic-tutor -f training/Modelfile
++ollama run socratic-tutor "What is recursion?"     # smoke test
++```
++Ollama must be running (`ollama serve`, or the desktop app).
++
++**2. Backend**
++```bash
++cd backend
++python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
++pip install -r requirements.txt
++uvicorn backend_main:app --reload --port 8000
++# http://localhost:8000/health  ->  "status": "healthy"
++```
++
++**3. Frontend**
++```bash
++cd frontend
++cp .env.example .env          # optional
++npm install
++npm run dev                   # http://localhost:5173
++```
++
++## Supabase (one-time)
++Run `supabase/schema.sql` in the Supabase SQL editor (creates `sessions` + RLS policies).
++For Google login and password reset, add `http://localhost:5173` under Authentication → URL Configuration → Redirect URLs.
++
++## Troubleshooting
++The header pill and the red banner in the app tell you which layer is down:
++
++| Pill | Meaning | Fix |
++|---|---|---|
++| BACKEND OFFLINE | FastAPI not reachable | `uvicorn backend_main:app --port 8000` in `backend/` |
++| OLLAMA OFFLINE | Backend is up, Ollama isn't | `ollama serve` |
++| MODEL NOT INSTALLED | Ollama has no `socratic-tutor` | `ollama create socratic-tutor -f training/Modelfile` (`ollama list` to check; or set `OLLAMA_MODEL`) |
++
++Tests: `cd backend && pip install -r requirements-dev.txt && pytest -q`
++Dataset check: `python training/validate_dataset.py`
+diff --git a/backend/.env.example b/backend/.env.example
+new file mode 100644
+index 0000000..e4413be
+--- /dev/null
++++ b/backend/.env.example
+@@ -0,0 +1,8 @@
++# Copy to .env (or export these) — all are optional, defaults shown.
++OLLAMA_URL=http://localhost:11434
++OLLAMA_MODEL=socratic-tutor
++OLLAMA_TIMEOUT=300
++OLLAMA_NUM_CTX=4096
++OLLAMA_NUM_PREDICT=700
++OLLAMA_TEMPERATURE=0.6
++CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173
+diff --git a/backend/backend_main.py b/backend/backend_main.py
+new file mode 100644
+index 0000000..ccab43e
+--- /dev/null
++++ b/backend/backend_main.py
+@@ -0,0 +1,381 @@
++"""
++Socratic Tutor backend — FastAPI server that sits between the React frontend
++and a locally running Ollama model.
++
++Run (from this directory):
++    uvicorn backend_main:app --reload --port 8000
++
++Endpoints (the contract SocraticTutor.jsx expects):
++    GET  /health      -> {status: "healthy" | "degraded", ollama, model_installed, ...}
++    POST /ask         -> start / continue a conversation (Socratic reply)
++    POST /next-hint   -> advance one hint stage (stage 6 = full solution)
++    POST /reset       -> forget a session
++"""
++from __future__ import annotations
++
++import logging
++import os
++import re
++import time
++import uuid
++from dataclasses import dataclass, field
++from typing import Literal, Optional
++
++import httpx
++from fastapi import FastAPI, HTTPException
++from fastapi.middleware.cors import CORSMiddleware
++from pydantic import BaseModel, Field
++
++log = logging.getLogger("socratic")
++logging.basicConfig(level=logging.INFO)
++
++# ── Config (override with environment variables) ─────────────────────────────
++OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
++OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "socratic-tutor")
++REQUEST_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "300"))  # CPU inference is slow
++NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))  # Ollama's default (2048) truncates prompts
++NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "700"))
++TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0.6"))
++CORS_ORIGINS = [
++    o.strip()
++    for o in os.getenv(
++        "CORS_ORIGINS",
++        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173",
++    ).split(",")
++    if o.strip()
++]
++
++MAX_HINTS = 6
++MAX_HISTORY = 12  # messages sent to the model per request
++SESSION_TTL = 6 * 3600
++MAX_SESSIONS = 500
++
++HINT_STAGES = {
++    1: "Conceptual Hint",
++    2: "Logical Direction",
++    3: "Algorithmic Hint",
++    4: "Edge Case Awareness",
++    5: "Pseudocode Guidance",
++    6: "Full Solution",
++}
++
++# Must match the system prompt used in training/dataset.jsonl so the fine-tuned
++# model sees the distribution it was trained on; session rules are appended.
++BASE_SYSTEM_PROMPT = (
++    "You are a smart AI tutor. For conceptual and theory questions, use the Socratic "
++    "method \u2014 guide with hints and questions, never give the answer directly. For "
++    "coding and math questions, provide complete, working solutions with clear "
++    "step-by-step explanations."
++)
++
++DIFFICULTY_GUIDE = {
++    "beginner": "Use simple words, small steps and everyday analogies. Be encouraging.",
++    "intermediate": "Balance short explanations with guiding questions.",
++    "advanced": "Be concise. Prefer sharp questions over explanations; assume solid fundamentals.",
++}
++
++STAGE_RULES = {
++    0: (
++        "SESSION RULES: This is a hint-based tutoring session. Do NOT give the final answer "
++        "or a complete code solution. Reply Socratically: briefly acknowledge the student's "
++        "message, then ask one or two guiding questions that move them forward. If they are "
++        "answering one of your earlier questions, say what is right, gently question what is "
++        "off, and ask the next question. Keep it under 150 words."
++    ),
++    1: "SESSION RULES: Give hint stage 1 of 6 \u2014 a CONCEPTUAL hint: name the core idea or "
++       "concept involved, without the method or any code. End with one guiding question.",
++    2: "SESSION RULES: Give hint stage 2 of 6 \u2014 a LOGICAL DIRECTION hint: describe the "
++       "line of reasoning to follow, without naming the exact algorithm or writing code.",
++    3: "SESSION RULES: Give hint stage 3 of 6 \u2014 an ALGORITHMIC hint: name the approach or "
++       "data structure and the main steps in plain English. No code.",
++    4: "SESSION RULES: Give hint stage 4 of 6 \u2014 EDGE CASE awareness: list the tricky inputs "
++       "and pitfalls the student should handle (empty input, duplicates, overflow, etc.). No full code.",
++    5: "SESSION RULES: Give hint stage 5 of 6 \u2014 PSEUDOCODE guidance: outline the solution as "
++       "short pseudocode (at most ~10 lines). Do not write finished, runnable code.",
++    6: "SESSION RULES: The student has used all hints. Now give the FULL SOLUTION: complete "
++       "working code and a clear step-by-step explanation, plus complexity.",
++}
++
++# ── Session store (in-memory; the frontend also persists to Supabase) ────────
++@dataclass
++class Session:
++    id: str
++    question: str
++    difficulty: str = "intermediate"
++    hint_level: int = 0
++    history: list = field(default_factory=list)  # [{"role","content"}]
++    last_user_text: str = ""
++    confusion: int = 0
++    updated: float = field(default_factory=time.time)
++
++
++SESSIONS: dict[str, Session] = {}
++
++
++def _prune() -> None:
++    now = time.time()
++    for sid in [s for s, v in SESSIONS.items() if now - v.updated > SESSION_TTL]:
++        del SESSIONS[sid]
++    if len(SESSIONS) > MAX_SESSIONS:
++        for sid, _ in sorted(SESSIONS.items(), key=lambda kv: kv[1].updated)[: len(SESSIONS) - MAX_SESSIONS]:
++            del SESSIONS[sid]
++
++
++# ── Schemas ──────────────────────────────────────────────────────────────────
++class ChatTurn(BaseModel):
++    role: Literal["user", "assistant"]
++    content: str = Field(max_length=20000)
++
++
++class AskRequest(BaseModel):
++    session_id: Optional[str] = None
++    message: str = Field(min_length=1, max_length=8000)
++    difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
++    attempt: str = ""
++    # Only used to restore a session the server no longer knows (e.g. after a restart).
++    history: list[ChatTurn] = Field(default_factory=list, max_length=60)
++    hint_level: int = Field(0, ge=0, le=MAX_HINTS)
++
++
++class NextHintRequest(BaseModel):
++    session_id: str
++    difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
++    history: list[ChatTurn] = Field(default_factory=list, max_length=60)
++    hint_level: int = Field(0, ge=0, le=MAX_HINTS)
++
++
++class ResetRequest(BaseModel):
++    session_id: Optional[str] = None
++
++
++# ── Student profile (cheap heuristics — no extra model call) ─────────────────
++_TOPICS = [
++    "binary search", "recursion", "dynamic programming", "memoization", "linked list",
++    "hash table", "binary tree", "bfs", "dfs", "dijkstra", "merge sort", "quicksort",
++    "sorting", "stack", "queue", "graph", "time complexity", "deadlock", "polymorphism",
++    "inheritance", "closure", "event loop", "two sum", "knapsack", "palindrome", "prime",
++]
++_CONFUSED = re.compile(r"\b(stuck|confus\w*|lost|don'?t (get|understand)|no idea|help)\b", re.I)
++_FRUSTRATED = re.compile(r"\b(frustrat\w*|annoy\w*|give up|hate|ugh|useless)\b", re.I)
++_CONFIDENT = re.compile(r"\b(got it|i see|makes sense|i understand|understood|oh!)\b", re.I)
++
++
++def _topic(question: str) -> str:
++    q = question.lower()
++    for t in _TOPICS:
++        if re.search(rf"\b{re.escape(t)}\b", q):
++            return t.title() if len(t) > 4 else t.upper()
++    q = re.sub(
++        r"^(write|implement|explain|solve|code|what is|what are|how does|how do|why does)\b[:\s]*(a|an|the)?\s*",
++        "", q.strip(), flags=re.I,
++    )
++    words = re.findall(r"[A-Za-z0-9+#']+", q)[:5]
++    return " ".join(words).title() or "General"
++
++
++def _profile(s: Session) -> dict:
++    if _FRUSTRATED.search(s.last_user_text):
++        mood = "Frustrated"
++    elif _CONFUSED.search(s.last_user_text):
++        mood = "Confused"
++    elif _CONFIDENT.search(s.last_user_text):
++        mood = "Confident"
++    else:
++        mood = "Curious"
++    turns = sum(1 for m in s.history if m["role"] == "user")
++    score = 50 + 4 * max(0, turns - s.hint_level - 1) - 8 * s.hint_level - 6 * s.confusion
++    score = max(5, min(95, score))
++    struggle_points = s.hint_level + s.confusion
++    struggle = "Low" if struggle_points <= 1 else "Medium" if struggle_points <= 3 else "High"
++    return {
++        "topic": _topic(s.question),
++        "understanding_score": score,
++        "emotional_state": mood,
++        "struggle_level": struggle,
++    }
++
++
++# ── Ollama ───────────────────────────────────────────────────────────────────
++async def _ollama_tags() -> list[str]:
++    """Names of installed models. Raises httpx errors if Ollama is unreachable."""
++    async with httpx.AsyncClient(timeout=3) as client:
++        r = await client.get(f"{OLLAMA_URL}/api/tags")
++        r.raise_for_status()
++        return [m.get("name", "") for m in r.json().get("models", [])]
++
++
++def _model_installed(names: list[str]) -> bool:
++    want = OLLAMA_MODEL
++    return any(
++        n == want or (":" not in want and n.split(":")[0] == want) for n in names
++    )
++
++
++async def call_ollama(messages: list[dict]) -> str:
++    payload = {
++        "model": OLLAMA_MODEL,
++        "messages": messages,
++        "stream": False,
++        "options": {"temperature": TEMPERATURE, "num_ctx": NUM_CTX, "num_predict": NUM_PREDICT, "top_p": 0.9},
++    }
++    try:
++        async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=5)) as client:
++            r = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
++    except httpx.ConnectError:
++        raise HTTPException(503, f"Cannot reach Ollama at {OLLAMA_URL}. Start it with `ollama serve`.")
++    except httpx.TimeoutException:
++        raise HTTPException(504, "The model took too long to respond. Try a smaller model/quantization or raise OLLAMA_TIMEOUT.")
++    except httpx.HTTPError as e:
++        raise HTTPException(502, f"Error talking to Ollama: {e}")
++
++    if r.status_code == 404:
++        raise HTTPException(
++            503,
++            f"Model '{OLLAMA_MODEL}' is not installed in Ollama. Create it with "
++            f"`ollama create {OLLAMA_MODEL} -f training/Modelfile` (check `ollama list`).",
++        )
++    if r.status_code >= 400:
++        raise HTTPException(502, f"Ollama returned {r.status_code}: {r.text[:300]}")
++
++    text = ((r.json().get("message") or {}).get("content") or "").strip()
++    if not text:
++        raise HTTPException(502, "The model returned an empty response.")
++    return text
++
++
++def _leaks_solution(text: str) -> bool:
++    """True if the reply contains a long fenced code block (i.e. a full solution)."""
++    return any(b.count("\n") > 12 for b in re.findall(r"```.*?```", text, flags=re.S))
++
++
++def _system_prompt(s: Session, stage: int) -> str:
++    return "\n\n".join([
++        BASE_SYSTEM_PROMPT,
++        f"Student level: {s.difficulty}. {DIFFICULTY_GUIDE[s.difficulty]}",
++        f"The student's original question: {s.question!r}",
++        STAGE_RULES[stage],
++    ])
++
++
++async def generate(s: Session, stage: int, user_text: str) -> str:
++    messages = [
++        {"role": "system", "content": _system_prompt(s, stage)},
++        *s.history[-MAX_HISTORY:],
++        {"role": "user", "content": user_text},
++    ]
++    text = await call_ollama(messages)
++    if stage < MAX_HINTS and _leaks_solution(text):
++        # The base model was fine-tuned to give full code for coding questions — pull it back once.
++        messages[0]["content"] += (
++            "\n\nREMINDER: your previous draft revealed too much. Answer again WITHOUT any "
++            "full code or final answer; follow the SESSION RULES exactly."
++        )
++        text = await call_ollama(messages)
++    return text
++
++
++def _restore(sid: Optional[str], difficulty: str, history: list[ChatTurn], hint_level: int, fallback_q: str = "") -> Session:
++    turns = [{"role": t.role, "content": t.content} for t in history][-MAX_HISTORY:]
++    first_user = next((t.content for t in history if t.role == "user"), fallback_q)
++    return Session(
++        id=sid or str(uuid.uuid4()),
++        question=(first_user or fallback_q)[:500],
++        difficulty=difficulty,
++        hint_level=hint_level,
++        history=turns,
++    )
++
++
++def _remember(s: Session, user_text: str, reply: str) -> None:
++    s.history += [{"role": "user", "content": user_text}, {"role": "assistant", "content": reply}]
++    s.history = s.history[-40:]
++    s.updated = time.time()
++    SESSIONS[s.id] = s
++    _prune()
++
++
++# ── App ──────────────────────────────────────────────────────────────────────
++app = FastAPI(title="Socratic Tutor API", version="2.0")
++app.add_middleware(
++    CORSMiddleware,
++    allow_origins=CORS_ORIGINS,
++    allow_methods=["*"],
++    allow_headers=["*"],
++)
++
++
++@app.get("/")
++def root():
++    return {"name": "Socratic Tutor API", "model": OLLAMA_MODEL, "docs": "/docs"}
++
++
++@app.get("/health")
++async def health():
++    info = {"model": OLLAMA_MODEL, "ollama_url": OLLAMA_URL, "ollama": False, "model_installed": False}
++    try:
++        info["ollama"] = True
++        info["model_installed"] = _model_installed(await _ollama_tags())
++    except httpx.HTTPError:
++        info["ollama"] = False
++    info["status"] = "healthy" if info["ollama"] and info["model_installed"] else "degraded"
++    return info
++
++
++@app.post("/ask")
++async def ask(req: AskRequest):
++    s = SESSIONS.get(req.session_id or "")
++    if s is None:
++        s = _restore(req.session_id, req.difficulty, req.history, req.hint_level, fallback_q=req.message)
++        if not req.history:
++            s.question = req.message[:500]
++    s.difficulty = req.difficulty
++
++    s.last_user_text = req.message
++    if _CONFUSED.search(req.message) or _FRUSTRATED.search(req.message):
++        s.confusion += 1
++
++    reply = await generate(s, s.hint_level, req.message)
++    _remember(s, req.message, reply)
++    return {
++        "session_id": s.id,
++        "response": reply,
++        "difficulty": s.difficulty,
++        "hint_level": s.hint_level,
++        "student_profile": _profile(s),
++    }
++
++
++@app.post("/next-hint")
++async def next_hint(req: NextHintRequest):
++    s = SESSIONS.get(req.session_id)
++    if s is None:
++        if not req.history:
++            raise HTTPException(404, "Unknown session. Ask a question first.")
++        s = _restore(req.session_id, req.difficulty, req.history, req.hint_level)
++    if s.hint_level >= MAX_HINTS:
++        raise HTTPException(409, "The full solution has already been revealed for this session.")
++
++    level = s.hint_level + 1
++    prompt = (
++        f"I'm stuck. Please give me hint stage {level} of {MAX_HINTS}: {HINT_STAGES[level]}."
++        if level < MAX_HINTS
++        else "I've used all my hints. Please show me the full solution with an explanation."
++    )
++    reply = await generate(s, level, prompt)
++    s.hint_level = level  # only advance once the model actually answered
++    _remember(s, "Please give me the next hint." if level < MAX_HINTS else "Please show me the full solution.", reply)
++    return {
++        "session_id": s.id,
++        "response": reply,
++        "hint_level": level,
++        "hint_stage": HINT_STAGES[level],
++        "is_final": level >= MAX_HINTS,
++        "student_profile": _profile(s),
++    }
++
++
++@app.post("/reset")
++def reset(req: ResetRequest):
++    if req.session_id:
++        SESSIONS.pop(req.session_id, None)
++    return {"status": "reset"}
+diff --git a/backend/requirements-dev.txt b/backend/requirements-dev.txt
+new file mode 100644
+index 0000000..a266747
+--- /dev/null
++++ b/backend/requirements-dev.txt
+@@ -0,0 +1,2 @@
++-r requirements.txt
++pytest>=8.0
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+new file mode 100644
+index 0000000..5139ebd
+--- /dev/null
++++ b/backend/requirements.txt
+@@ -0,0 +1,4 @@
++fastapi>=0.110
++uvicorn[standard]>=0.29
++httpx>=0.27
++pydantic>=2.6
+diff --git a/backend/test_backend.py b/backend/test_backend.py
+new file mode 100644
+index 0000000..bcb5cc7
+--- /dev/null
++++ b/backend/test_backend.py
+@@ -0,0 +1,127 @@
++"""Run: pip install -r requirements-dev.txt && pytest -q   (no Ollama needed)"""
++import httpx
++import pytest
++from fastapi.testclient import TestClient
++
++import backend_main as bm
++
++LONG_CODE = "```python\n" + "\n".join(f"x{i} = {i}" for i in range(20)) + "\n```"
++
++
++@pytest.fixture(autouse=True)
++def clean():
++    bm.SESSIONS.clear()
++    yield
++    bm.SESSIONS.clear()
++
++
++@pytest.fixture
++def calls(monkeypatch):
++    log = []
++
++    async def fake(messages):
++        log.append(messages)
++        return "What do you think happens when the list is empty?"
++
++    monkeypatch.setattr(bm, "call_ollama", fake)
++    return log
++
++
++client = TestClient(bm.app)
++
++
++def test_health_degraded_when_ollama_down(monkeypatch):
++    async def boom():
++        raise httpx.ConnectError("down")
++    monkeypatch.setattr(bm, "_ollama_tags", boom)
++    r = client.get("/health").json()
++    assert r["status"] == "degraded" and r["ollama"] is False
++
++
++def test_health_degraded_when_model_missing(monkeypatch):
++    async def tags():
++        return ["llama3.1:8b"]
++    monkeypatch.setattr(bm, "_ollama_tags", tags)
++    r = client.get("/health").json()
++    assert r["ollama"] is True and r["model_installed"] is False and r["status"] == "degraded"
++
++
++def test_health_healthy_matches_latest_tag(monkeypatch):
++    async def tags():
++        return ["socratic-tutor:latest"]
++    monkeypatch.setattr(bm, "_ollama_tags", tags)
++    assert client.get("/health").json()["status"] == "healthy"
++
++
++def test_ask_creates_session_and_profile(calls):
++    r = client.post("/ask", json={"message": "Implement binary search", "difficulty": "beginner"})
++    assert r.status_code == 200
++    d = r.json()
++    assert d["session_id"] and d["response"] and d["hint_level"] == 0
++    assert d["student_profile"]["topic"] == "Binary Search"
++    assert "SESSION RULES" in calls[0][0]["content"]
++
++
++def test_hint_progression_to_solution(calls):
++    sid = client.post("/ask", json={"message": "Solve two sum problem"}).json()["session_id"]
++    for level in range(1, 6):
++        d = client.post("/next-hint", json={"session_id": sid}).json()
++        assert d["hint_level"] == level and d["is_final"] is False
++    d = client.post("/next-hint", json={"session_id": sid}).json()
++    assert d["hint_level"] == 6 and d["is_final"] is True and d["hint_stage"] == "Full Solution"
++    assert client.post("/next-hint", json={"session_id": sid}).status_code == 409
++
++
++def test_next_hint_unknown_session_404(calls):
++    assert client.post("/next-hint", json={"session_id": "nope"}).status_code == 404
++
++
++def test_session_restored_from_history(calls):
++    hist = [{"role": "user", "content": "What is recursion?"}, {"role": "assistant", "content": "Think of mirrors."}]
++    d = client.post("/next-hint", json={"session_id": "old-id", "history": hist, "hint_level": 2}).json()
++    assert d["hint_level"] == 3 and d["session_id"] == "old-id"
++
++
++def test_leaky_hint_is_retried(monkeypatch):
++    answers = iter([LONG_CODE, "Think about the midpoint."])
++    seen = []
++
++    async def fake(messages):
++        seen.append(messages[0]["content"])
++        return next(answers)
++
++    monkeypatch.setattr(bm, "call_ollama", fake)
++    sid = client.post("/ask", json={"message": "Write quicksort"}).json()
++    assert sid["response"] == "Think about the midpoint." and "REMINDER" in seen[1]
++
++
++def test_full_solution_stage_may_contain_code(monkeypatch):
++    n = {"c": 0}
++
++    async def fake(messages):
++        n["c"] += 1
++        return LONG_CODE
++
++    monkeypatch.setattr(bm, "call_ollama", fake)
++    s = bm.Session(id="s", question="q", hint_level=5)
++    bm.SESSIONS["s"] = s
++    d = client.post("/next-hint", json={"session_id": "s"}).json()
++    assert d["is_final"] and n["c"] == 1  # no retry at stage 6
++
++
++def test_ollama_down_gives_503(monkeypatch):
++    class Boom:
++        def __init__(self, *a, **k): pass
++        async def __aenter__(self): return self
++        async def __aexit__(self, *a): return False
++        async def post(self, *a, **k): raise httpx.ConnectError("refused")
++    monkeypatch.setattr(bm.httpx, "AsyncClient", Boom)
++    r = client.post("/ask", json={"message": "hi"})
++    assert r.status_code == 503 and "ollama serve" in r.json()["detail"]
++
++
++def test_reset_and_validation(calls):
++    sid = client.post("/ask", json={"message": "hello"}).json()["session_id"]
++    assert client.post("/reset", json={"session_id": sid}).json() == {"status": "reset"}
++    assert sid not in bm.SESSIONS
++    assert client.post("/ask", json={"message": ""}).status_code == 422
+diff --git a/frontend/.env.example b/frontend/.env.example
+new file mode 100644
+index 0000000..75d6ece
+--- /dev/null
++++ b/frontend/.env.example
+@@ -0,0 +1,4 @@
++# Copy to .env — all optional; defaults shown / existing project used as fallback.
++VITE_BACKEND_URL=http://localhost:8000
++VITE_SUPABASE_URL=https://YOUR-PROJECT.supabase.co
++VITE_SUPABASE_ANON_KEY=YOUR_PUBLISHABLE_KEY
+diff --git a/frontend/index.html b/frontend/index.html
+index 48c7c0c..190df9b 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -4,6 +4,9 @@
+     <meta charset="UTF-8" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <title>Socratic Tutor</title>
++    <link rel="preconnect" href="https://fonts.googleapis.com" />
++    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
++    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+   </head>
+   <body>
+     <div id="root"></div>
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index d0b99c5..c6bb227 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -4,11 +4,13 @@ import { useState, useEffect, useCallback } from "react";
+ import { supabase, signOut, fetchSessions, saveSession } from "./lib/supabase";
+ import AuthPage from "./AuthPage";
+ import SocraticTutor from "./SocraticTutor";
++import ResetPassword from "./ResetPassword";
+ 
+ export default function App() {
+   const [user, setUser]               = useState(null);
+   const [authLoading, setAuthLoading] = useState(true);
+   const [dbSessions, setDbSessions]   = useState([]); // sessions from Supabase
++  const [recovering, setRecovering]   = useState(false); // arrived via password-reset email
+ 
+   const userId = user?.id ?? null;
+ 
+@@ -31,8 +33,9 @@ export default function App() {
+ 
+     const {
+       data: { subscription },
+-    } = supabase.auth.onAuthStateChange((_event, session) => {
++    } = supabase.auth.onAuthStateChange((event, session) => {
+       if (!isMounted) return;
++      if (event === "PASSWORD_RECOVERY") setRecovering(true);
+       const nextUser = session?.user ?? null;
+       setUser((prev) => (prev?.id === nextUser?.id ? prev : nextUser));
+       if (!nextUser) setDbSessions([]);
+@@ -121,6 +124,10 @@ export default function App() {
+     );
+   }
+ 
++  if (recovering && user) {
++    return <ResetPassword onDone={() => { setRecovering(false); window.history.replaceState({}, "", "/"); }} />;
++  }
++
+   if (!user) {
+     return <AuthPage onAuth={setUser} />;
+   }
+diff --git a/frontend/src/AuthPage.jsx b/frontend/src/AuthPage.jsx
+index a7cfa48..034f157 100644
+--- a/frontend/src/AuthPage.jsx
++++ b/frontend/src/AuthPage.jsx
+@@ -11,26 +11,14 @@ const ASCII_LOGO = `
+  ███████║╚██████╔╝╚██████╗██║  ██║██║  ██║   ██║   ██║╚██████╗
+  ╚══════╝ ╚═════╝  ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝   ╚═╝ ╚═════╝`.trim();
+ 
+-// ── Typewriter hook ───────────────────────────────────────────────
+-function useTypewriter(text, speed = 18, startDelay = 0) {
+-  const [displayed, setDisplayed] = useState("");
+-  const [done, setDone] = useState(false);
+-  useEffect(() => {
+-    setDisplayed("");
+-    setDone(false);
+-    let i = 0;
+-    const timer = setTimeout(() => {
+-      const iv = setInterval(() => {
+-        i++;
+-        setDisplayed(text.slice(0, i));
+-        if (i >= text.length) { clearInterval(iv); setDone(true); }
+-      }, speed);
+-      return () => clearInterval(iv);
+-    }, startDelay);
+-    return () => clearTimeout(timer);
+-  }, [text]);
+-  return { displayed, done };
+-}
++// ── Boot log ──────────────────────────────────────────────────────
++const BOOT_MESSAGES = [
++  { text:"Initializing SocraticBot v2.0 ...", delay:0 },
++  { text:"Loading pedagogical engine ............ [OK]", delay:320 },
++  { text:"Connecting knowledge base ............. [OK]", delay:580 },
++  { text:"Adaptive tutoring system ready ........ [OK]", delay:860 },
++  { text:"Awaiting user authentication ...", delay:1100 },
++];
+ 
+ // ── Blinking cursor ───────────────────────────────────────────────
+ function Cursor({ active = true }) {
+@@ -102,24 +90,21 @@ export default function AuthPage({ onAuth }) {
+   const [showForm, setShowForm]   = useState(false);
+   const [logLines, setLogLines]   = useState([]);
+ 
+-  // ── Boot sequence ───────────────────────────────────────────────
+-  const bootMessages = [
+-    { text:"Initializing SocraticBot v2.0 ...", delay:0 },
+-    { text:"Loading pedagogical engine ............ [OK]", delay:320 },
+-    { text:"Connecting knowledge base ............. [OK]", delay:580 },
+-    { text:"Adaptive tutoring system ready ........ [OK]", delay:860 },
+-    { text:"Awaiting user authentication ...", delay:1100 },
+-  ];
+-
++  // ── Boot sequence (timers are cleaned up so StrictMode doesn't duplicate lines) ──
+   useEffect(() => {
+-    bootMessages.forEach(({ text, delay }) => {
+-      setTimeout(() => {
++    const timers = [];
++    BOOT_MESSAGES.forEach(({ text, delay }) => {
++      timers.push(setTimeout(() => {
+         setLogLines(prev => [...prev, text]);
+         if (delay === 1100) {
+-          setTimeout(() => { setBootDone(true); setTimeout(() => setShowForm(true), 300); }, 500);
++          timers.push(setTimeout(() => {
++            setBootDone(true);
++            timers.push(setTimeout(() => setShowForm(true), 300));
++          }, 500));
+         }
+-      }, delay);
++      }, delay));
+     });
++    return () => timers.forEach(clearTimeout);
+   }, []);
+ 
+   // ── Helpers ─────────────────────────────────────────────────────
+@@ -161,7 +146,7 @@ export default function AuthPage({ onAuth }) {
+         setTimeout(() => onAuth(data.user), 800);
+ 
+       } else if (mode === "register") {
+-        const { data, error } = await signUpEmail(email, password, username);
++        const { error } = await signUpEmail(email, password, username);
+         if (error) throw error;
+         setStatus({ text:"Account created. Check your email to confirm, then login.", type:"success" });
+         setTimeout(() => switchMode("login"), 2500);
+@@ -205,7 +190,6 @@ export default function AuthPage({ onAuth }) {
+   return (
+     <>
+       <style>{`
+-        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Syne:wght@700;800&display=swap');
+         *, *::before, *::after { box-sizing:border-box; margin:0; padding:0; }
+         html, body, #root { width:100%; height:100%; overflow:hidden; background:#050505; }
+         @keyframes fadeIn  { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
+diff --git a/frontend/src/ResetPassword.jsx b/frontend/src/ResetPassword.jsx
+new file mode 100644
+index 0000000..656b991
+--- /dev/null
++++ b/frontend/src/ResetPassword.jsx
+@@ -0,0 +1,49 @@
++// src/ResetPassword.jsx
++// Shown after the user clicks the link in the password-reset email
++// (Supabase fires PASSWORD_RECOVERY and signs them in with a short-lived session).
++import { useState } from "react";
++import { supabase } from "./lib/supabase";
++
++const mono = "'JetBrains Mono',monospace";
++
++export default function ResetPassword({ onDone }) {
++  const [password, setPassword] = useState("");
++  const [confirm, setConfirm]   = useState("");
++  const [status, setStatus]     = useState(null); // { text, type }
++  const [loading, setLoading]   = useState(false);
++
++  async function submit(e) {
++    e.preventDefault();
++    if (password.length < 6) return setStatus({ text: "Minimum 6 characters", type: "error" });
++    if (password !== confirm) return setStatus({ text: "Passwords do not match", type: "error" });
++    setLoading(true);
++    const { error } = await supabase.auth.updateUser({ password });
++    setLoading(false);
++    if (error) return setStatus({ text: error.message, type: "error" });
++    setStatus({ text: "Password updated. Loading your sessions ...", type: "success" });
++    setTimeout(onDone, 900);
++  }
++
++  const field = {
++    width: "100%", background: "transparent", border: "none", borderBottom: "1px solid rgba(74,222,128,0.3)",
++    outline: "none", color: "#e0e0e0", fontSize: 12, fontFamily: mono, padding: "6px 0", marginBottom: 14,
++  };
++
++  return (
++    <div style={{ position: "fixed", inset: 0, background: "#050505", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: mono }}>
++      <form onSubmit={submit} style={{ width: "min(420px,92vw)", padding: 22, border: "1px solid rgba(74,222,128,0.18)", borderRadius: 6, background: "rgba(10,10,10,0.96)" }}>
++        <div style={{ color: "#4ade80", fontSize: 11, fontWeight: 600, marginBottom: 16 }}>└─$ auth.set_new_password()</div>
++        {status && (
++          <div style={{ color: status.type === "error" ? "#f87171" : "#4ade80", fontSize: 10, marginBottom: 10 }}>
++            [{status.type === "error" ? "ERROR" : "OK"}] {status.text}
++          </div>
++        )}
++        <input type="password" autoFocus placeholder="new password" value={password} onChange={(e) => setPassword(e.target.value)} style={field} />
++        <input type="password" placeholder="confirm new password" value={confirm} onChange={(e) => setConfirm(e.target.value)} style={field} />
++        <button type="submit" disabled={loading} style={{ width: "100%", padding: 10, background: "#4ade80", border: "none", borderRadius: 4, color: "#050505", fontSize: 11, fontWeight: 700, fontFamily: mono, cursor: loading ? "not-allowed" : "pointer", opacity: loading ? 0.6 : 1 }}>
++          {loading ? "SAVING..." : "> SET NEW PASSWORD"}
++        </button>
++      </form>
++    </div>
++  );
++}
+diff --git a/frontend/src/SocraticTutor.jsx b/frontend/src/SocraticTutor.jsx
+index a8d4945..d0afecb 100644
+--- a/frontend/src/SocraticTutor.jsx
++++ b/frontend/src/SocraticTutor.jsx
+@@ -1,7 +1,8 @@
+ import { useState, useRef, useEffect } from "react";
+ 
+-// ─── YOUR FASTAPI BACKEND URL ─────────────────────────────────────────────────
+-const BACKEND_URL = "http://localhost:8000";
++// ─── FASTAPI BACKEND URL (override with VITE_BACKEND_URL in frontend/.env) ────
++const BACKEND_URL = (import.meta.env.VITE_BACKEND_URL || "http://localhost:8000").replace(/\/$/, "");
++const REQUEST_TIMEOUT_MS = 300_000; // local models on CPU can be slow
+ 
+ // ─── CONSTANTS ────────────────────────────────────────────────────────────────
+ const MAX_HINTS = 6;
+@@ -21,6 +22,45 @@ const DIFFICULTY_CONFIG = {
+ };
+ 
+ // ─── HELPERS ──────────────────────────────────────────────────────────────────
++// FastAPI returns `detail` as a string for our errors but as an array for validation errors.
++async function readError(res) {
++  try {
++    const body = await res.json();
++    if (typeof body.detail === "string") return body.detail;
++    if (Array.isArray(body.detail)) return body.detail.map((d) => d.msg).join("; ");
++  } catch { /* body was not JSON */ }
++  return `Backend error (${res.status})`;
++}
++
++function networkMessage(err) {
++  if (err?.name === "TimeoutError" || err?.name === "AbortError")
++    return "The model took too long to respond. Try again, or use a smaller model.";
++  if (err instanceof TypeError)
++    return `Could not reach the backend at ${BACKEND_URL}. Is uvicorn running on port 8000?`;
++  return err?.message || "Something went wrong.";
++}
++
++// Messages as the API / Supabase store them (no UI-only fields, no error bubbles).
++function toApiMessages(msgs) {
++  return msgs
++    .filter((m) => !m.isError && m.content)
++    .map((m) => ({ role: m.role, content: m.isNextHint ? "Please give me the next hint." : m.content }));
++}
++
++// Normalise a Supabase row into what the sidebar renders.
++function dbSessionToItem(row) {
++  const msgs = Array.isArray(row.messages) ? row.messages : [];
++  const firstUser = msgs.find((m) => m.role === "user")?.content || row.topic || "Session";
++  return {
++    id: row.id,
++    preview: firstUser.slice(0, 36),
++    difficulty: row.difficulty || "intermediate",
++    time: row.updated_at
++      ? new Date(row.updated_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
++      : "",
++    row,
++  };
++}
+ function detectCode(text) {
+   return /```|function |def |class |import |#include|SELECT |var |let |const /.test(text);
+ }
+@@ -72,7 +112,10 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+   const [isCode, setIsCode]                   = useState(false);
+   const [sidebarOpen, setSidebarOpen]         = useState(true);
+   const [sessionHistory, setSessionHistory]   = useState([]);
+-  const allSessions = [...sessionHistory, ...dbSessions.filter(s => !sessionHistory.find(l => l.id === s.id))];
++  const allSessions = [
++    ...sessionHistory,
++    ...dbSessions.filter((r) => !sessionHistory.find((l) => l.id === r.id)).map(dbSessionToItem),
++  ];
+   const [showWelcome, setShowWelcome]         = useState(true);
+   const [studentProfile, setStudentProfile]   = useState(null);
+   const [backendStatus, setBackendStatus]     = useState("checking"); // checking | online | offline
+@@ -88,7 +131,8 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+     try {
+       const res = await fetch(`${BACKEND_URL}/health`, { signal: AbortSignal.timeout(5000) });
+       const data = await res.json();
+-      setBackendStatus(data.status === "healthy" ? "online" : "offline");
++      if (data.status === "healthy") setBackendStatus("online");
++      else setBackendStatus(data.ollama ? "no-model" : "no-ollama");
+     } catch {
+       setBackendStatus("offline");
+     }
+@@ -103,9 +147,27 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+     }
+   }, [input]);
+ 
++  // ── Persist to Supabase (never lets a DB failure break the chat) ────────────
++  async function persist(id, msgs, level, solved, topic, diff) {
++    if (!onPersistSession || !id) return;
++    try {
++      const { error } = (await onPersistSession({
++        session_id: id,
++        topic:      topic || "Unknown",
++        difficulty: diff || difficulty,
++        hint_level: level,
++        messages:   toApiMessages(msgs),
++        is_solved:  solved,
++      })) || {};
++      if (error) console.warn("Could not save session:", error.message || error);
++    } catch (e) {
++      console.warn("Could not save session:", e);
++    }
++  }
++
+   // ── SEND MESSAGE → POST /ask ────────────────────────────────────────────────
+   async function sendMessage(userMessage) {
+-    if (!userMessage.trim()) return;
++    if (!userMessage.trim() || loading) return;
+     setShowWelcome(false);
+     setLoading(true);
+ 
+@@ -123,44 +185,31 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+       const res = await fetch(`${BACKEND_URL}/ask`, {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
++        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+         body: JSON.stringify({
+           session_id:  sessionId,
+           message:     userMessage,
+           difficulty:  difficulty,
+           attempt:     isCode ? userMessage : "",
++          // lets the backend rebuild the session if it restarted or this was loaded from history
++          history:     toApiMessages(messages).slice(-12),
++          hint_level:  hintLevel,
+         }),
+       });
+-
+-      if (!res.ok) {
+-        const err = await res.json();
+-        throw new Error(err.detail || "Backend error");
+-      }
+-
++      if (!res.ok) throw new Error(await readError(res));
+       const data = await res.json();
+ 
+-      // Save session ID from backend
+       if (data.session_id) setSessionId(data.session_id);
+-
+-      // Update student profile display
+       if (data.student_profile) setStudentProfile(data.student_profile);
++      if (typeof data.hint_level === "number") setHintLevel(data.hint_level);
+ 
+-      setMessages([...updated, {
+-        role:    "assistant",
+-        content: data.response,
+-        type:    "hint",
+-      }]);
++      const assistantMsg = { role: "assistant", content: data.response, type: "hint" };
++      const finalMsgs = [...updated, assistantMsg];
++      setMessages(finalMsgs);
++      setBackendStatus("online");
+ 
+-      // Persist to Supabase
+-      if (onPersistSession && data.session_id) {
+-        onPersistSession({
+-          session_id: data.session_id,
+-          topic:       data.student_profile?.topic || "Unknown",
+-          difficulty:  data.difficulty || difficulty,
+-          hint_level:  data.hint_level || 0,
+-          messages:    [...apiMessages, { role:"user", content:userMessage }, { role:"assistant", content:data.response }],
+-          is_solved:   false,
+-        });
+-      }
++      persist(data.session_id, finalMsgs, data.hint_level ?? hintLevel, solutionRevealed,
++              data.student_profile?.topic, data.difficulty);
+ 
+       // Track in sidebar
+       setSessionHistory((prev) => {
+@@ -178,19 +227,17 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+     } catch (err) {
+       setMessages([...updated, {
+         role:    "assistant",
+-        content: `❌ ${err.message || "Could not connect to backend. Make sure uvicorn is running on port 8000."}`,
++        content: `❌ ${networkMessage(err)}`,
+         isError: true,
+       }]);
++      if (err instanceof TypeError) setBackendStatus("no-ollama");
+     }
+     setLoading(false);
+   }
+ 
+   // ── NEXT HINT → POST /next-hint ─────────────────────────────────────────────
+   async function requestNextHint() {
+-    if (!sessionId) {
+-      alert("Please ask a question first before requesting hints.");
+-      return;
+-    }
++    if (!sessionId || loading) return;
+     setLoading(true);
+     const nextLevel = Math.min(hintLevel + 1, MAX_HINTS);
+     const isFinal   = nextLevel >= MAX_HINTS;
+@@ -209,30 +256,37 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+       const res = await fetch(`${BACKEND_URL}/next-hint`, {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+-        body: JSON.stringify({ session_id: sessionId }),
++        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
++        body: JSON.stringify({
++          session_id: sessionId,
++          difficulty,
++          history:    toApiMessages(messages).slice(-12),
++          hint_level: hintLevel,
++        }),
+       });
+-
+-      if (!res.ok) {
+-        const err = await res.json();
+-        throw new Error(err.detail || "Backend error");
+-      }
+-
++      if (!res.ok) throw new Error(await readError(res));
+       const data = await res.json();
++
+       setHintLevel(data.hint_level);
+       if (data.is_final) setSolutionRevealed(true);
++      if (data.student_profile) setStudentProfile(data.student_profile);
+ 
+-      setMessages([...updated, {
++      const finalMsgs = [...updated, {
+         role:       "assistant",
+         content:    data.response,
+         isSolution: data.is_final,
+         hintStage:  data.hint_stage,
+         type:       data.is_final ? "solution" : "hint",
+-      }]);
++      }];
++      setMessages(finalMsgs);
++      persist(sessionId, finalMsgs, data.hint_level, !!data.is_final,
++              data.student_profile?.topic || studentProfile?.topic, difficulty);
+ 
+     } catch (err) {
+-      setMessages([...updated, {
++      // drop the optimistic "[Stage n]" bubble so the UI and the hint counter stay in sync
++      setMessages([...messages, {
+         role:    "assistant",
+-        content: `❌ ${err.message || "Backend error on next-hint."}`,
++        content: `❌ ${networkMessage(err)}`,
+         isError: true,
+       }]);
+     }
+@@ -248,7 +302,9 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+           headers: { "Content-Type": "application/json" },
+           body: JSON.stringify({ session_id: sessionId }),
+         });
+-      } catch {}
++      } catch (e) {
++        console.debug("reset: backend not reachable, clearing locally", e);
++      }
+     }
+     setMessages([]);
+     setHintLevel(0);
+@@ -259,6 +315,24 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+     setStudentProfile(null);
+   }
+ 
++  // ── Open a past session from the sidebar ────────────────────────────────────
++  function openSession(item) {
++    const row = item.row;
++    if (!row || !Array.isArray(row.messages) || row.messages.length === 0) return;
++    const level = row.hint_level || 0;
++    setMessages(row.messages.map((m) => ({
++      ...m,
++      type: m.role === "assistant" ? "hint" : undefined,
++      isSolution: m.role === "assistant" && level >= MAX_HINTS && m === row.messages[row.messages.length - 1],
++    })));
++    setSessionId(row.id);
++    setHintLevel(level);
++    setSolutionRevealed(!!row.is_solved || level >= MAX_HINTS);
++    setDifficulty(row.difficulty || "intermediate");
++    setStudentProfile(null);
++    setShowWelcome(false);
++  }
++
+   function handleKey(e) {
+     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(input); }
+   }
+@@ -273,7 +347,6 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+       <style>{`
+         *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+         html, body, #root { width: 100% !important; height: 100% !important; overflow: hidden !important; background: #080808 !important; }
+-        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&family=Syne:wght@700;800&display=swap');
+         ::-webkit-scrollbar { width: 3px; }
+         ::-webkit-scrollbar-track { background: transparent; }
+         ::-webkit-scrollbar-thumb { background: rgba(74,222,128,0.15); border-radius: 2px; }
+@@ -306,9 +379,13 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+             </div>
+             {/* Backend status indicator */}
+             <div style={{ display:"flex", alignItems:"center", gap:5, padding:"2px 10px", border:`1px solid ${backendStatus === "online" ? "rgba(74,222,128,0.14)" : "rgba(248,113,113,0.3)"}`, borderRadius:20 }}>
+-              <span style={{ width:5, height:5, borderRadius:"50%", background: backendStatus === "online" ? "#4ade80" : backendStatus === "offline" ? "#f87171" : "#facc15", animation:"blink 2.5s infinite", display:"inline-block" }} />
++              <span style={{ width:5, height:5, borderRadius:"50%", background: backendStatus === "online" ? "#4ade80" : backendStatus === "checking" ? "#facc15" : "#f87171", animation:"blink 2.5s infinite", display:"inline-block" }} />
+               <span style={{ fontSize:9, color: backendStatus === "online" ? "rgba(74,222,128,0.5)" : "rgba(248,113,113,0.7)", letterSpacing:"0.1em" }}>
+-                {backendStatus === "online" ? "BACKEND ONLINE" : backendStatus === "offline" ? "BACKEND OFFLINE" : "CHECKING..."}
++                {backendStatus === "online" ? "BACKEND ONLINE"
++                  : backendStatus === "offline" ? "BACKEND OFFLINE"
++                  : backendStatus === "no-ollama" ? "OLLAMA OFFLINE"
++                  : backendStatus === "no-model" ? "MODEL NOT INSTALLED"
++                  : "CHECKING..."}
+               </span>
+             </div>
+           </div>
+@@ -361,7 +438,7 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+                 {allSessions.length === 0 ? (
+                   <div style={{ padding:"24px 14px", fontSize:11, color:"rgba(255,255,255,0.16)", textAlign:"center", lineHeight:1.7 }}>No sessions yet.<br/>Ask your first question.</div>
+                 ) : allSessions.map((s) => (
+-                  <div key={s.id} className="sidebar-row" style={{ padding:"10px 14px", borderBottom:"1px solid rgba(255,255,255,0.03)", cursor:"pointer", transition:"background 0.15s" }}>
++                  <div key={s.id} className="sidebar-row" onClick={() => openSession(s)} style={{ padding:"10px 14px", borderBottom:"1px solid rgba(255,255,255,0.03)", cursor:"pointer", transition:"background 0.15s" }}>
+                     <div style={{ fontSize:11, color:"rgba(255,255,255,0.6)", marginBottom:4, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>{s.preview}…</div>
+                     <div style={{ display:"flex", justifyContent:"space-between", fontSize:9 }}>
+                       <span style={{ color: DIFFICULTY_CONFIG[s.difficulty]?.color }}>{s.difficulty}</span>
+@@ -437,12 +514,23 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
+             <div style={{ flex:1, overflowY:"auto", overflowX:"hidden" }}>
+               <div style={{ maxWidth:780, margin:"0 auto", padding:"28px 28px 8px", width:"100%" }}>
+ 
+-                {/* Backend offline warning */}
+-                {backendStatus === "offline" && (
+-                  <div style={{ padding:"12px 16px", background:"rgba(248,113,113,0.06)", border:"1px solid rgba(248,113,113,0.25)", borderRadius:8, marginBottom:20, fontSize:12, color:"#fca5a5", lineHeight:1.6 }}>
+-                    ⚠️ <strong>Backend is offline.</strong> Make sure you run:<br/>
+-                    <code style={{ fontSize:11, color:"#f87171" }}>uvicorn backend_main:app --reload --port 8000</code><br/>
+-                    Also make sure <code style={{ fontSize:11, color:"#f87171" }}>ollama serve</code> is running.
++                {/* Backend / Ollama problems */}
++                {["offline", "no-ollama", "no-model"].includes(backendStatus) && (
++                  <div style={{ padding:"12px 16px", background:"rgba(248,113,113,0.06)", border:"1px solid rgba(248,113,113,0.25)", borderRadius:8, marginBottom:20, fontSize:12, color:"#fca5a5", lineHeight:1.7 }}>
++                    {backendStatus === "offline" && (<>
++                      ⚠️ <strong>Backend is offline.</strong> From the <code>backend/</code> folder run:<br/>
++                      <code style={{ fontSize:11, color:"#f87171" }}>uvicorn backend_main:app --reload --port 8000</code>
++                    </>)}
++                    {backendStatus === "no-ollama" && (<>
++                      ⚠️ <strong>Ollama isn't running.</strong> Start it with <code style={{ fontSize:11, color:"#f87171" }}>ollama serve</code> (or open the Ollama app).
++                    </>)}
++                    {backendStatus === "no-model" && (<>
++                      ⚠️ <strong>The tutor model isn't installed in Ollama.</strong> Create it with:<br/>
++                      <code style={{ fontSize:11, color:"#f87171" }}>ollama create socratic-tutor -f training/Modelfile</code>
++                    </>)}
++                    <div style={{ marginTop:8 }}>
++                      <button onClick={checkBackend} style={{ background:"none", border:"1px solid rgba(248,113,113,0.35)", borderRadius:5, color:"#f87171", fontSize:10, padding:"3px 10px", cursor:"pointer", fontFamily:"inherit" }}>Re-check</button>
++                    </div>
+                   </div>
+                 )}
+ 
+diff --git a/frontend/src/lib/supabase.js b/frontend/src/lib/supabase.js
+index e43e84a..f239564 100644
+--- a/frontend/src/lib/supabase.js
++++ b/frontend/src/lib/supabase.js
+@@ -1,12 +1,13 @@
+ // src/lib/supabase.js
+ // ─────────────────────────────────────────────────────────────────
+-// Replace the two values below with your actual Supabase project
+-// credentials from: https://app.supabase.com → Settings → API
++// Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in frontend/.env
++// (see .env.example). Values come from https://app.supabase.com → Settings → API.
++// The fallbacks below keep the existing project working out of the box.
+ // ─────────────────────────────────────────────────────────────────
+ import { createClient } from '@supabase/supabase-js';
+ 
+-const SUPABASE_URL  = 'https://stkqysrgajogigytytzw.supabase.co';
+-const SUPABASE_ANON = 'sb_publishable_Ci9FXXDQ1_ElXrd0aza8mw_MaHVvzMO';
++const SUPABASE_URL  = import.meta.env.VITE_SUPABASE_URL      || 'https://stkqysrgajogigytytzw.supabase.co';
++const SUPABASE_ANON = import.meta.env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_Ci9FXXDQ1_ElXrd0aza8mw_MaHVvzMO';
+ 
+ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON, {
+   auth: {
+@@ -63,7 +64,7 @@ export async function saveSession(userId, sessionData) {
+     user_id:      userId,
+     topic:        sessionData.topic        || 'Unknown',
+     difficulty:   sessionData.difficulty   || 'intermediate',
+-    hint_level:   sessionData.hint_level   || 0,
++    hint_level:   sessionData.hint_level   ?? 0,
+     messages:     sessionData.messages     || [],
+     is_solved:    sessionData.is_solved    || false,
+     updated_at:   new Date().toISOString(),
+diff --git a/supabase/schema.sql b/supabase/schema.sql
+new file mode 100644
+index 0000000..0bbdcbe
+--- /dev/null
++++ b/supabase/schema.sql
+@@ -0,0 +1,24 @@
++-- Run once in Supabase → SQL Editor. Safe to re-run.
++create table if not exists public.sessions (
++  id          uuid primary key,
++  user_id     uuid not null references auth.users(id) on delete cascade,
++  topic       text        not null default 'Unknown',
++  difficulty  text        not null default 'intermediate',
++  hint_level  int         not null default 0,
++  messages    jsonb       not null default '[]'::jsonb,
++  is_solved   boolean     not null default false,
++  created_at  timestamptz not null default now(),
++  updated_at  timestamptz not null default now()
++);
++create index if not exists sessions_user_updated_idx on public.sessions (user_id, updated_at desc);
++
++alter table public.sessions enable row level security;
++
++drop policy if exists "sessions_select_own" on public.sessions;
++drop policy if exists "sessions_insert_own" on public.sessions;
++drop policy if exists "sessions_update_own" on public.sessions;
++drop policy if exists "sessions_delete_own" on public.sessions;
++create policy "sessions_select_own" on public.sessions for select using (auth.uid() = user_id);
++create policy "sessions_insert_own" on public.sessions for insert with check (auth.uid() = user_id);
++create policy "sessions_update_own" on public.sessions for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
++create policy "sessions_delete_own" on public.sessions for delete using (auth.uid() = user_id);
+diff --git a/training/Modelfile b/training/Modelfile
+new file mode 100644
+index 0000000..b92c9a0
+--- /dev/null
++++ b/training/Modelfile
+@@ -0,0 +1,32 @@
++# Build:  ollama create socratic-tutor -f training/Modelfile   (run from the repo root)
++# Put the GGUF you downloaded from Colab at: training/socratic-tutor-gguf/unsloth.Q4_K_M.gguf
++FROM ./socratic-tutor-gguf/unsloth.Q4_K_M.gguf
++
++# Llama 3.1 chat template. Without this Ollama feeds raw text to the model, which was
++# fine-tuned on the Llama-3 chat format, and the output comes back garbled / never stops.
++TEMPLATE """{{- if .System }}<|start_header_id|>system<|end_header_id|>
++
++{{ .System }}<|eot_id|>
++{{- end }}
++{{- range $i, $_ := .Messages }}
++{{- $last := eq (len (slice $.Messages $i)) 1 }}
++{{- if eq .Role "user" }}<|start_header_id|>user<|end_header_id|>
++
++{{ .Content }}<|eot_id|>{{ if $last }}<|start_header_id|>assistant<|end_header_id|>
++
++{{ end }}
++{{- else if eq .Role "assistant" }}<|start_header_id|>assistant<|end_header_id|>
++
++{{ .Content }}{{ if not $last }}<|eot_id|>{{ end }}
++{{- end }}
++{{- end }}"""
++
++# Same system prompt the model was trained with (training/dataset.jsonl).
++SYSTEM """You are a smart AI tutor. For conceptual and theory questions, use the Socratic method — guide with hints and questions, never give the answer directly. For coding and math questions, provide complete, working solutions with clear step-by-step explanations."""
++
++PARAMETER stop "<|start_header_id|>"
++PARAMETER stop "<|end_header_id|>"
++PARAMETER stop "<|eot_id|>"
++PARAMETER temperature 0.6
++PARAMETER top_p 0.9
++PARAMETER num_ctx 4096
+diff --git a/training/Socratic_Tutor_Finetune.ipynb b/training/Socratic_Tutor_Finetune.ipynb
+index 209e6bf..8cb7208 100644
+--- a/training/Socratic_Tutor_Finetune.ipynb
++++ b/training/Socratic_Tutor_Finetune.ipynb
+@@ -31,1384 +31,13 @@
+   },
+   {
+    "cell_type": "code",
+-   "execution_count": 1,
++   "execution_count": null,
+    "metadata": {},
+-   "outputs": [
+-    {
+-     "name": "stdout",
+-     "output_type": "stream",
+-     "text": [
+-      "Defaulting to user installation because normal site-packages is not writeable\n",
+-      "Collecting unsloth\n",
+-      "  Downloading unsloth-2026.3.17-py3-none-any.whl.metadata (55 kB)\n",
+-      "Collecting unsloth_zoo>=2026.3.6 (from unsloth)\n",
+-      "  Downloading unsloth_zoo-2026.3.6-py3-none-any.whl.metadata (32 kB)\n",
+-      "Collecting wheel>=0.42.0 (from unsloth)\n",
+-      "  Downloading wheel-0.46.3-py3-none-any.whl.metadata (2.4 kB)\n",
+-      "Requirement already satisfied: packaging in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from unsloth) (26.0)\n",
+-      "Collecting torch<2.11.0,>=2.4.0 (from unsloth)\n",
+-      "  Downloading torch-2.10.0-cp314-cp314-win_amd64.whl.metadata (31 kB)\n",
+-      "Collecting torchvision (from unsloth)\n",
+-      "  Downloading torchvision-0.26.0-cp314-cp314-win_amd64.whl.metadata (5.5 kB)\n",
+-      "Collecting numpy (from unsloth)\n",
+-      "  Downloading numpy-2.4.3-cp314-cp314-win_amd64.whl.metadata (6.6 kB)\n",
+-      "Requirement already satisfied: tqdm in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from unsloth) (4.67.3)\n",
+-      "Requirement already satisfied: psutil in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from unsloth) (7.2.2)\n",
+-      "Collecting tyro (from unsloth)\n",
+-      "  Downloading tyro-1.0.11-py3-none-any.whl.metadata (12 kB)\n",
+-      "Requirement already satisfied: protobuf in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from unsloth) (5.29.6)\n",
+-      "Collecting xformers>=0.0.27.post2 (from unsloth)\n",
+-      "  Downloading xformers-0.0.35-py39-none-win_amd64.whl.metadata (1.0 kB)\n",
+-      "Collecting bitsandbytes!=0.46.0,!=0.48.0,>=0.45.5 (from unsloth)\n",
+-      "  Downloading bitsandbytes-0.49.2-py3-none-win_amd64.whl.metadata (10 kB)\n",
+-      "Collecting triton-windows (from unsloth)\n",
+-      "  Downloading triton_windows-3.6.0.post26-cp314-cp314-win_amd64.whl.metadata (1.8 kB)\n",
+-      "Collecting sentencepiece>=0.2.0 (from unsloth)\n",
+-      "  Downloading sentencepiece-0.2.1-cp314-cp314-win_amd64.whl.metadata (10 kB)\n",
+-      "Collecting datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1 (from unsloth)\n",
+-      "  Downloading datasets-4.3.0-py3-none-any.whl.metadata (18 kB)\n",
+-      "Collecting accelerate>=0.34.1 (from unsloth)\n",
+-      "  Downloading accelerate-1.13.0-py3-none-any.whl.metadata (19 kB)\n",
+-      "Collecting peft!=0.11.0,>=0.18.0 (from unsloth)\n",
+-      "  Downloading peft-0.18.1-py3-none-any.whl.metadata (14 kB)\n",
+-      "Collecting huggingface_hub>=0.34.0 (from unsloth)\n",
+-      "  Downloading huggingface_hub-1.8.0-py3-none-any.whl.metadata (13 kB)\n",
+-      "Collecting hf_transfer (from unsloth)\n",
+-      "  Downloading hf_transfer-0.1.9-cp38-abi3-win_amd64.whl.metadata (1.8 kB)\n",
+-      "Collecting diffusers (from unsloth)\n",
+-      "  Downloading diffusers-0.37.1-py3-none-any.whl.metadata (20 kB)\n",
+-      "Collecting transformers!=4.52.0,!=4.52.1,!=4.52.2,!=4.52.3,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.0,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.3.0,>=4.51.3 (from unsloth)\n",
+-      "  Downloading transformers-5.3.0-py3-none-any.whl.metadata (32 kB)\n",
+-      "Collecting trl!=0.19.0,<=0.24.0,>=0.18.2 (from unsloth)\n",
+-      "  Downloading trl-0.24.0-py3-none-any.whl.metadata (11 kB)\n",
+-      "Collecting typer (from unsloth)\n",
+-      "  Downloading typer-0.24.1-py3-none-any.whl.metadata (16 kB)\n",
+-      "Requirement already satisfied: pydantic in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from unsloth) (2.12.5)\n",
+-      "Collecting pyyaml (from unsloth)\n",
+-      "  Downloading pyyaml-6.0.3-cp314-cp314-win_amd64.whl.metadata (2.4 kB)\n",
+-      "Requirement already satisfied: nest-asyncio in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from unsloth) (1.6.0)\n",
+-      "Collecting filelock (from datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading filelock-3.25.2-py3-none-any.whl.metadata (2.0 kB)\n",
+-      "Collecting pyarrow>=21.0.0 (from datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading pyarrow-23.0.1-cp314-cp314-win_amd64.whl.metadata (3.1 kB)\n",
+-      "Collecting dill<0.4.1,>=0.3.0 (from datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading dill-0.4.0-py3-none-any.whl.metadata (10 kB)\n",
+-      "Collecting pandas (from datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading pandas-3.0.1-cp314-cp314-win_amd64.whl.metadata (19 kB)\n",
+-      "Requirement already satisfied: requests>=2.32.2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (2.33.0)\n",
+-      "Requirement already satisfied: httpx<1.0.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (0.28.1)\n",
+-      "Collecting xxhash (from datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading xxhash-3.6.0-cp314-cp314-win_amd64.whl.metadata (13 kB)\n",
+-      "Collecting multiprocess<0.70.17 (from datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading multiprocess-0.70.16-py312-none-any.whl.metadata (7.2 kB)\n",
+-      "Collecting fsspec<=2025.9.0,>=2023.1.0 (from fsspec[http]<=2025.9.0,>=2023.1.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading fsspec-2025.9.0-py3-none-any.whl.metadata (10 kB)\n",
+-      "Collecting aiohttp!=4.0.0a0,!=4.0.0a1 (from fsspec[http]<=2025.9.0,>=2023.1.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading aiohttp-3.13.4-cp314-cp314-win_amd64.whl.metadata (8.4 kB)\n",
+-      "Requirement already satisfied: anyio in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpx<1.0.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (4.13.0)\n",
+-      "Requirement already satisfied: certifi in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpx<1.0.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (2026.2.25)\n",
+-      "Requirement already satisfied: httpcore==1.* in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpx<1.0.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (1.0.9)\n",
+-      "Requirement already satisfied: idna in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpx<1.0.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (3.11)\n",
+-      "Requirement already satisfied: h11>=0.16 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpcore==1.*->httpx<1.0.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (0.16.0)\n",
+-      "Collecting hf-xet<2.0.0,>=1.4.2 (from huggingface_hub>=0.34.0->unsloth)\n",
+-      "  Downloading hf_xet-1.4.2-cp37-abi3-win_amd64.whl.metadata (4.9 kB)\n",
+-      "Requirement already satisfied: typing-extensions>=4.1.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from huggingface_hub>=0.34.0->unsloth) (4.15.0)\n",
+-      "Collecting sympy>=1.13.3 (from torch<2.11.0,>=2.4.0->unsloth)\n",
+-      "  Downloading sympy-1.14.0-py3-none-any.whl.metadata (12 kB)\n",
+-      "Collecting networkx>=2.5.1 (from torch<2.11.0,>=2.4.0->unsloth)\n",
+-      "  Downloading networkx-3.6.1-py3-none-any.whl.metadata (6.8 kB)\n",
+-      "Collecting jinja2 (from torch<2.11.0,>=2.4.0->unsloth)\n",
+-      "  Downloading jinja2-3.1.6-py3-none-any.whl.metadata (2.9 kB)\n",
+-      "Collecting setuptools (from torch<2.11.0,>=2.4.0->unsloth)\n",
+-      "  Downloading setuptools-82.0.1-py3-none-any.whl.metadata (6.5 kB)\n",
+-      "Collecting regex!=2019.12.17 (from transformers!=4.52.0,!=4.52.1,!=4.52.2,!=4.52.3,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.0,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.3.0,>=4.51.3->unsloth)\n",
+-      "  Downloading regex-2026.3.32-cp314-cp314-win_amd64.whl.metadata (41 kB)\n",
+-      "Collecting tokenizers<=0.23.0,>=0.22.0 (from transformers!=4.52.0,!=4.52.1,!=4.52.2,!=4.52.3,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.0,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.3.0,>=4.51.3->unsloth)\n",
+-      "  Downloading tokenizers-0.22.2-cp39-abi3-win_amd64.whl.metadata (7.4 kB)\n",
+-      "Collecting safetensors>=0.4.3 (from transformers!=4.52.0,!=4.52.1,!=4.52.2,!=4.52.3,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.0,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.3.0,>=4.51.3->unsloth)\n",
+-      "  Downloading safetensors-0.7.0-cp38-abi3-win_amd64.whl.metadata (4.2 kB)\n",
+-      "Collecting aiohappyeyeballs>=2.5.0 (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading aiohappyeyeballs-2.6.1-py3-none-any.whl.metadata (5.9 kB)\n",
+-      "Collecting aiosignal>=1.4.0 (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading aiosignal-1.4.0-py3-none-any.whl.metadata (3.7 kB)\n",
+-      "Collecting attrs>=17.3.0 (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading attrs-26.1.0-py3-none-any.whl.metadata (8.8 kB)\n",
+-      "Collecting frozenlist>=1.1.1 (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading frozenlist-1.8.0-cp314-cp314-win_amd64.whl.metadata (21 kB)\n",
+-      "Collecting multidict<7.0,>=4.5 (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading multidict-6.7.1-cp314-cp314-win_amd64.whl.metadata (5.5 kB)\n",
+-      "Collecting propcache>=0.2.0 (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading propcache-0.4.1-cp314-cp314-win_amd64.whl.metadata (14 kB)\n",
+-      "Collecting yarl<2.0,>=1.17.0 (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading yarl-1.23.0-cp314-cp314-win_amd64.whl.metadata (82 kB)\n",
+-      "Requirement already satisfied: charset_normalizer<4,>=2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from requests>=2.32.2->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (3.4.6)\n",
+-      "Requirement already satisfied: urllib3<3,>=1.26 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from requests>=2.32.2->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (2.6.3)\n",
+-      "Collecting mpmath<1.4,>=1.1.0 (from sympy>=1.13.3->torch<2.11.0,>=2.4.0->unsloth)\n",
+-      "  Downloading mpmath-1.3.0-py3-none-any.whl.metadata (8.6 kB)\n",
+-      "Requirement already satisfied: colorama in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from tqdm->unsloth) (0.4.6)\n",
+-      "Collecting torchao>=0.13.0 (from unsloth_zoo>=2026.3.6->unsloth)\n",
+-      "  Downloading torchao-0.16.0-py3-none-any.whl.metadata (20 kB)\n",
+-      "Collecting cut_cross_entropy (from unsloth_zoo>=2026.3.6->unsloth)\n",
+-      "  Downloading cut_cross_entropy-25.1.1-py3-none-any.whl.metadata (9.3 kB)\n",
+-      "Collecting pillow (from unsloth_zoo>=2026.3.6->unsloth)\n",
+-      "  Downloading pillow-12.1.1-cp314-cp314-win_amd64.whl.metadata (9.0 kB)\n",
+-      "Collecting msgspec (from unsloth_zoo>=2026.3.6->unsloth)\n",
+-      "  Downloading msgspec-0.20.0-cp314-cp314-win_amd64.whl.metadata (5.6 kB)\n",
+-      "Collecting importlib-metadata (from diffusers->unsloth)\n",
+-      "  Downloading importlib_metadata-9.0.0-py3-none-any.whl.metadata (4.5 kB)\n",
+-      "Collecting zipp>=3.20 (from importlib-metadata->diffusers->unsloth)\n",
+-      "  Downloading zipp-3.23.0-py3-none-any.whl.metadata (3.6 kB)\n",
+-      "Collecting MarkupSafe>=2.0 (from jinja2->torch<2.11.0,>=2.4.0->unsloth)\n",
+-      "  Downloading markupsafe-3.0.3-cp314-cp314-win_amd64.whl.metadata (2.8 kB)\n",
+-      "Requirement already satisfied: python-dateutil>=2.8.2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from pandas->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (2.9.0.post0)\n",
+-      "Collecting tzdata (from pandas->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth)\n",
+-      "  Downloading tzdata-2025.3-py2.py3-none-any.whl.metadata (1.4 kB)\n",
+-      "Requirement already satisfied: six>=1.5 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from python-dateutil>=2.8.2->pandas->datasets!=4.0.*,!=4.1.0,<4.4.0,>=3.4.1->unsloth) (1.17.0)\n",
+-      "Requirement already satisfied: annotated-types>=0.6.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from pydantic->unsloth) (0.7.0)\n",
+-      "Requirement already satisfied: pydantic-core==2.41.5 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from pydantic->unsloth) (2.41.5)\n",
+-      "Requirement already satisfied: typing-inspection>=0.4.2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from pydantic->unsloth) (0.4.2)\n",
+-      "INFO: pip is looking at multiple versions of torchvision to determine which version is compatible with other requirements. This could take a while.\n",
+-      "Collecting torchvision (from unsloth)\n",
+-      "  Downloading torchvision-0.25.0-cp314-cp314-win_amd64.whl.metadata (5.4 kB)\n",
+-      "Requirement already satisfied: click>=8.2.1 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from typer->unsloth) (8.3.1)\n",
+-      "Collecting shellingham>=1.3.0 (from typer->unsloth)\n",
+-      "  Downloading shellingham-1.5.4-py2.py3-none-any.whl.metadata (3.5 kB)\n",
+-      "Collecting rich>=12.3.0 (from typer->unsloth)\n",
+-      "  Downloading rich-14.3.3-py3-none-any.whl.metadata (18 kB)\n",
+-      "Requirement already satisfied: annotated-doc>=0.0.2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from typer->unsloth) (0.0.4)\n",
+-      "Collecting markdown-it-py>=2.2.0 (from rich>=12.3.0->typer->unsloth)\n",
+-      "  Downloading markdown_it_py-4.0.0-py3-none-any.whl.metadata (7.3 kB)\n",
+-      "Requirement already satisfied: pygments<3.0.0,>=2.13.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from rich>=12.3.0->typer->unsloth) (2.19.2)\n",
+-      "Collecting mdurl~=0.1 (from markdown-it-py>=2.2.0->rich>=12.3.0->typer->unsloth)\n",
+-      "  Downloading mdurl-0.1.2-py3-none-any.whl.metadata (1.6 kB)\n",
+-      "Collecting docstring-parser>=0.15 (from tyro->unsloth)\n",
+-      "  Downloading docstring_parser-0.17.0-py3-none-any.whl.metadata (3.5 kB)\n",
+-      "Collecting typeguard>=4.0.0 (from tyro->unsloth)\n",
+-      "  Downloading typeguard-4.5.1-py3-none-any.whl.metadata (3.8 kB)\n",
+-      "Downloading unsloth-2026.3.17-py3-none-any.whl (62.8 MB)\n",
+-      "   ---------------------------------------- 0.0/62.8 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 0.5/62.8 MB 8.0 MB/s eta 0:00:08\n",
+-      "   -- ------------------------------------- 3.9/62.8 MB 15.1 MB/s eta 0:00:04\n",
+-      "   ------ --------------------------------- 9.7/62.8 MB 21.0 MB/s eta 0:00:03\n",
+-      "   ---------- ----------------------------- 16.0/62.8 MB 24.1 MB/s eta 0:00:02\n",
+-      "   -------------- ------------------------- 22.5/62.8 MB 26.1 MB/s eta 0:00:02\n",
+-      "   ------------------ --------------------- 28.8/62.8 MB 26.6 MB/s eta 0:00:02\n",
+-      "   ---------------------- ----------------- 35.1/62.8 MB 27.3 MB/s eta 0:00:02\n",
+-      "   --------------------------- ------------ 42.5/62.8 MB 28.6 MB/s eta 0:00:01\n",
+-      "   ------------------------------- -------- 49.8/62.8 MB 29.3 MB/s eta 0:00:01\n",
+-      "   ----------------------------------- ---- 55.1/62.8 MB 29.0 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------  62.4/62.8 MB 29.6 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 62.8/62.8 MB 28.9 MB/s  0:00:02\n",
+-      "Downloading datasets-4.3.0-py3-none-any.whl (506 kB)\n",
+-      "Downloading dill-0.4.0-py3-none-any.whl (119 kB)\n",
+-      "Downloading fsspec-2025.9.0-py3-none-any.whl (199 kB)\n",
+-      "Downloading huggingface_hub-1.8.0-py3-none-any.whl (625 kB)\n",
+-      "   ---------------------------------------- 0.0/625.2 kB ? eta -:--:--\n",
+-      "   ---------------------------------------- 625.2/625.2 kB 34.0 MB/s  0:00:00\n",
+-      "Downloading hf_xet-1.4.2-cp37-abi3-win_amd64.whl (3.7 MB)\n",
+-      "   ---------------------------------------- 0.0/3.7 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 3.7/3.7 MB 39.6 MB/s  0:00:00\n",
+-      "Downloading multiprocess-0.70.16-py312-none-any.whl (146 kB)\n",
+-      "Downloading torch-2.10.0-cp314-cp314-win_amd64.whl (113.8 MB)\n",
+-      "   ---------------------------------------- 0.0/113.8 MB ? eta -:--:--\n",
+-      "   -- ------------------------------------- 7.6/113.8 MB 37.2 MB/s eta 0:00:03\n",
+-      "   ---- ----------------------------------- 14.2/113.8 MB 34.4 MB/s eta 0:00:03\n",
+-      "   ------- -------------------------------- 21.0/113.8 MB 34.6 MB/s eta 0:00:03\n",
+-      "   -------- ------------------------------- 25.4/113.8 MB 31.6 MB/s eta 0:00:03\n",
+-      "   ---------- ----------------------------- 31.2/113.8 MB 30.2 MB/s eta 0:00:03\n",
+-      "   ------------- -------------------------- 38.5/113.8 MB 31.2 MB/s eta 0:00:03\n",
+-      "   ---------------- ----------------------- 45.6/113.8 MB 31.5 MB/s eta 0:00:03\n",
+-      "   ------------------ --------------------- 52.4/113.8 MB 31.9 MB/s eta 0:00:02\n",
+-      "   --------------------- ------------------ 60.0/113.8 MB 32.4 MB/s eta 0:00:02\n",
+-      "   ----------------------- ---------------- 66.8/113.8 MB 32.5 MB/s eta 0:00:02\n",
+-      "   -------------------------- ------------- 74.2/113.8 MB 32.8 MB/s eta 0:00:02\n",
+-      "   ---------------------------- ----------- 80.2/113.8 MB 32.9 MB/s eta 0:00:02\n",
+-      "   ------------------------------ --------- 86.8/113.8 MB 32.5 MB/s eta 0:00:01\n",
+-      "   --------------------------------- ------ 94.6/113.8 MB 32.8 MB/s eta 0:00:01\n",
+-      "   ---------------------------------- ---- 101.4/113.8 MB 32.9 MB/s eta 0:00:01\n",
+-      "   ------------------------------------- - 108.8/113.8 MB 33.1 MB/s eta 0:00:01\n",
+-      "   --------------------------------------  113.5/113.8 MB 33.2 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 113.8/113.8 MB 32.1 MB/s  0:00:03\n",
+-      "Downloading transformers-5.3.0-py3-none-any.whl (10.7 MB)\n",
+-      "   ---------------------------------------- 0.0/10.7 MB ? eta -:--:--\n",
+-      "   ----------------------------- ---------- 7.9/10.7 MB 38.1 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 10.7/10.7 MB 33.2 MB/s  0:00:00\n",
+-      "Downloading tokenizers-0.22.2-cp39-abi3-win_amd64.whl (2.7 MB)\n",
+-      "   ---------------------------------------- 0.0/2.7 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 2.7/2.7 MB 34.5 MB/s  0:00:00\n",
+-      "Downloading trl-0.24.0-py3-none-any.whl (423 kB)\n",
+-      "Downloading accelerate-1.13.0-py3-none-any.whl (383 kB)\n",
+-      "Downloading aiohttp-3.13.4-cp314-cp314-win_amd64.whl (464 kB)\n",
+-      "Downloading multidict-6.7.1-cp314-cp314-win_amd64.whl (45 kB)\n",
+-      "Downloading yarl-1.23.0-cp314-cp314-win_amd64.whl (89 kB)\n",
+-      "Downloading aiohappyeyeballs-2.6.1-py3-none-any.whl (15 kB)\n",
+-      "Downloading aiosignal-1.4.0-py3-none-any.whl (7.5 kB)\n",
+-      "Downloading attrs-26.1.0-py3-none-any.whl (67 kB)\n",
+-      "Downloading bitsandbytes-0.49.2-py3-none-win_amd64.whl (55.4 MB)\n",
+-      "   ---------------------------------------- 0.0/55.4 MB ? eta -:--:--\n",
+-      "   --- ------------------------------------ 4.2/55.4 MB 20.3 MB/s eta 0:00:03\n",
+-      "   ------- -------------------------------- 10.0/55.4 MB 23.9 MB/s eta 0:00:02\n",
+-      "   ----------- ---------------------------- 15.7/55.4 MB 25.0 MB/s eta 0:00:02\n",
+-      "   --------------- ------------------------ 21.0/55.4 MB 25.4 MB/s eta 0:00:02\n",
+-      "   ------------------- -------------------- 26.5/55.4 MB 25.7 MB/s eta 0:00:02\n",
+-      "   ---------------------- ----------------- 31.2/55.4 MB 25.3 MB/s eta 0:00:01\n",
+-      "   --------------------------- ------------ 37.7/55.4 MB 26.1 MB/s eta 0:00:01\n",
+-      "   ------------------------------- -------- 43.3/55.4 MB 26.2 MB/s eta 0:00:01\n",
+-      "   ----------------------------------- ---- 48.8/55.4 MB 26.2 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------  54.3/55.4 MB 26.3 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 55.4/55.4 MB 25.7 MB/s  0:00:02\n",
+-      "Downloading filelock-3.25.2-py3-none-any.whl (26 kB)\n",
+-      "Downloading frozenlist-1.8.0-cp314-cp314-win_amd64.whl (44 kB)\n",
+-      "Downloading networkx-3.6.1-py3-none-any.whl (2.1 MB)\n",
+-      "   ---------------------------------------- 0.0/2.1 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 2.1/2.1 MB 32.4 MB/s  0:00:00\n",
+-      "Downloading numpy-2.4.3-cp314-cp314-win_amd64.whl (12.4 MB)\n",
+-      "   ---------------------------------------- 0.0/12.4 MB ? eta -:--:--\n",
+-      "   ------------- -------------------------- 4.2/12.4 MB 20.9 MB/s eta 0:00:01\n",
+-      "   --------------------- ------------------ 6.8/12.4 MB 16.1 MB/s eta 0:00:01\n",
+-      "   ------------------------------------- -- 11.5/12.4 MB 18.3 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 12.4/12.4 MB 18.5 MB/s  0:00:00\n",
+-      "Downloading peft-0.18.1-py3-none-any.whl (556 kB)\n",
+-      "   ---------------------------------------- 0.0/557.0 kB ? eta -:--:--\n",
+-      "   ---------------------------------------- 557.0/557.0 kB 22.2 MB/s  0:00:00\n",
+-      "Downloading propcache-0.4.1-cp314-cp314-win_amd64.whl (41 kB)\n",
+-      "Downloading pyarrow-23.0.1-cp314-cp314-win_amd64.whl (28.2 MB)\n",
+-      "   ---------------------------------------- 0.0/28.2 MB ? eta -:--:--\n",
+-      "   ------ --------------------------------- 4.5/28.2 MB 21.8 MB/s eta 0:00:02\n",
+-      "   ------------ --------------------------- 8.9/28.2 MB 22.1 MB/s eta 0:00:01\n",
+-      "   -------------------- ------------------- 14.4/28.2 MB 23.4 MB/s eta 0:00:01\n",
+-      "   -------------------------- ------------- 18.6/28.2 MB 22.9 MB/s eta 0:00:01\n",
+-      "   ------------------------------- -------- 22.5/28.2 MB 22.2 MB/s eta 0:00:01\n",
+-      "   -------------------------------------- - 27.3/28.2 MB 22.4 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 28.2/28.2 MB 22.1 MB/s  0:00:01\n",
+-      "Downloading pyyaml-6.0.3-cp314-cp314-win_amd64.whl (156 kB)\n",
+-      "Downloading regex-2026.3.32-cp314-cp314-win_amd64.whl (281 kB)\n",
+-      "Downloading safetensors-0.7.0-cp38-abi3-win_amd64.whl (341 kB)\n",
+-      "Downloading sentencepiece-0.2.1-cp314-cp314-win_amd64.whl (1.2 MB)\n",
+-      "   ---------------------------------------- 0.0/1.2 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 1.2/1.2 MB 17.1 MB/s  0:00:00\n",
+-      "Downloading sympy-1.14.0-py3-none-any.whl (6.3 MB)\n",
+-      "   ---------------------------------------- 0.0/6.3 MB ? eta -:--:--\n",
+-      "   ------------------------------------ --- 5.8/6.3 MB 27.3 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 6.3/6.3 MB 26.1 MB/s  0:00:00\n",
+-      "Downloading mpmath-1.3.0-py3-none-any.whl (536 kB)\n",
+-      "   ---------------------------------------- 0.0/536.2 kB ? eta -:--:--\n",
+-      "   ---------------------------------------- 536.2/536.2 kB 28.6 MB/s  0:00:00\n",
+-      "Downloading unsloth_zoo-2026.3.6-py3-none-any.whl (403 kB)\n",
+-      "Downloading torchao-0.16.0-py3-none-any.whl (1.2 MB)\n",
+-      "   ---------------------------------------- 0.0/1.2 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 1.2/1.2 MB 26.3 MB/s  0:00:00\n",
+-      "Downloading wheel-0.46.3-py3-none-any.whl (30 kB)\n",
+-      "Downloading xformers-0.0.35-py39-none-win_amd64.whl (2.6 MB)\n",
+-      "   ---------------------------------------- 0.0/2.6 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 2.6/2.6 MB 30.4 MB/s  0:00:00\n",
+-      "Downloading cut_cross_entropy-25.1.1-py3-none-any.whl (22 kB)\n",
+-      "Downloading diffusers-0.37.1-py3-none-any.whl (5.0 MB)\n",
+-      "   ---------------------------------------- 0.0/5.0 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 5.0/5.0 MB 29.5 MB/s  0:00:00\n",
+-      "Downloading hf_transfer-0.1.9-cp38-abi3-win_amd64.whl (1.2 MB)\n",
+-      "   ---------------------------------------- 0.0/1.2 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 1.2/1.2 MB 13.4 MB/s  0:00:00\n",
+-      "Downloading importlib_metadata-9.0.0-py3-none-any.whl (27 kB)\n",
+-      "Downloading zipp-3.23.0-py3-none-any.whl (10 kB)\n",
+-      "Downloading jinja2-3.1.6-py3-none-any.whl (134 kB)\n",
+-      "Downloading markupsafe-3.0.3-cp314-cp314-win_amd64.whl (15 kB)\n",
+-      "Downloading msgspec-0.20.0-cp314-cp314-win_amd64.whl (193 kB)\n",
+-      "Downloading pandas-3.0.1-cp314-cp314-win_amd64.whl (9.9 MB)\n",
+-      "   ---------------------------------------- 0.0/9.9 MB ? eta -:--:--\n",
+-      "   ---------------------- ----------------- 5.5/9.9 MB 26.1 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 9.9/9.9 MB 27.1 MB/s  0:00:00\n",
+-      "Downloading pillow-12.1.1-cp314-cp314-win_amd64.whl (7.2 MB)\n",
+-      "   ---------------------------------------- 0.0/7.2 MB ? eta -:--:--\n",
+-      "   -------------------------------- ------- 5.8/7.2 MB 28.3 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 7.2/7.2 MB 26.0 MB/s  0:00:00\n",
+-      "Downloading setuptools-82.0.1-py3-none-any.whl (1.0 MB)\n",
+-      "   ---------------------------------------- 0.0/1.0 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 1.0/1.0 MB 17.9 MB/s  0:00:00\n",
+-      "Downloading torchvision-0.25.0-cp314-cp314-win_amd64.whl (4.3 MB)\n",
+-      "   ---------------------------------------- 0.0/4.3 MB ? eta -:--:--\n",
+-      "   ---------------------------------------- 4.3/4.3 MB 29.5 MB/s  0:00:00\n",
+-      "Downloading triton_windows-3.6.0.post26-cp314-cp314-win_amd64.whl (48.6 MB)\n",
+-      "   ---------------------------------------- 0.0/48.6 MB ? eta -:--:--\n",
+-      "   -- ------------------------------------- 3.1/48.6 MB 14.9 MB/s eta 0:00:04\n",
+-      "   --- ------------------------------------ 4.7/48.6 MB 11.8 MB/s eta 0:00:04\n",
+-      "   ------ --------------------------------- 8.1/48.6 MB 13.2 MB/s eta 0:00:04\n",
+-      "   --------- ------------------------------ 12.1/48.6 MB 14.6 MB/s eta 0:00:03\n",
+-      "   -------------- ------------------------- 17.3/48.6 MB 16.8 MB/s eta 0:00:02\n",
+-      "   ------------------ --------------------- 22.5/48.6 MB 18.4 MB/s eta 0:00:02\n",
+-      "   ----------------------- ---------------- 28.3/48.6 MB 19.8 MB/s eta 0:00:02\n",
+-      "   ---------------------------- ----------- 34.6/48.6 MB 21.2 MB/s eta 0:00:01\n",
+-      "   ------------------------------ --------- 36.7/48.6 MB 20.1 MB/s eta 0:00:01\n",
+-      "   ---------------------------------- ----- 42.5/48.6 MB 20.9 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------  48.5/48.6 MB 21.8 MB/s eta 0:00:01\n",
+-      "   ---------------------------------------- 48.6/48.6 MB 21.2 MB/s  0:00:02\n",
+-      "Downloading typer-0.24.1-py3-none-any.whl (56 kB)\n",
+-      "Downloading rich-14.3.3-py3-none-any.whl (310 kB)\n",
+-      "Downloading markdown_it_py-4.0.0-py3-none-any.whl (87 kB)\n",
+-      "Downloading mdurl-0.1.2-py3-none-any.whl (10.0 kB)\n",
+-      "Downloading shellingham-1.5.4-py2.py3-none-any.whl (9.8 kB)\n",
+-      "Downloading tyro-1.0.11-py3-none-any.whl (183 kB)\n",
+-      "Downloading docstring_parser-0.17.0-py3-none-any.whl (36 kB)\n",
+-      "Downloading typeguard-4.5.1-py3-none-any.whl (36 kB)\n",
+-      "Downloading tzdata-2025.3-py2.py3-none-any.whl (348 kB)\n",
+-      "Downloading xxhash-3.6.0-cp314-cp314-win_amd64.whl (32 kB)\n",
+-      "Installing collected packages: torchao, mpmath, zipp, xxhash, wheel, tzdata, typeguard, triton-windows, sympy, shellingham, setuptools, sentencepiece, safetensors, regex, pyyaml, pyarrow, propcache, pillow, numpy, networkx, multidict, msgspec, mdurl, MarkupSafe, hf-xet, hf_transfer, fsspec, frozenlist, filelock, docstring-parser, dill, attrs, aiohappyeyeballs, yarl, tyro, pandas, multiprocess, markdown-it-py, jinja2, importlib-metadata, aiosignal, torch, rich, aiohttp, xformers, typer, torchvision, cut_cross_entropy, bitsandbytes, huggingface_hub, tokenizers, diffusers, datasets, accelerate, transformers, trl, peft, unsloth_zoo, unsloth\n",
+-      "\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "   ----------------------------------------  0/59 [torchao]\n",
+-      "    ---------------------------------------  1/59 [mpmath]\n",
+-      "    ---------------------------------------  1/59 [mpmath]\n",
+-      "    ---------------------------------------  1/59 [mpmath]\n",
+-      "    ---------------------------------------  1/59 [mpmath]\n",
+-      "    ---------------------------------------  1/59 [mpmath]\n",
+-      "    ---------------------------------------  1/59 [mpmath]\n",
+-      "    ---------------------------------------  1/59 [mpmath]\n",
+-      "    ---------------------------------------  1/59 [mpmath]\n",
+-      "   -- -------------------------------------  4/59 [wheel]\n",
+-      "   -- -------------------------------------  4/59 [wheel]\n",
+-      "   --- ------------------------------------  5/59 [tzdata]\n",
+-      "   ---- -----------------------------------  6/59 [typeguard]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ---- -----------------------------------  7/59 [triton-windows]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ----- ----------------------------------  8/59 [sympy]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   ------ --------------------------------- 10/59 [setuptools]\n",
+-      "   -------- ------------------------------- 12/59 [safetensors]\n",
+-      "   --------- ------------------------------ 14/59 [pyyaml]\n",
+-      "   --------- ------------------------------ 14/59 [pyyaml]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ---------- ----------------------------- 15/59 [pyarrow]\n",
+-      "   ----------- ---------------------------- 17/59 [pillow]\n",
+-      "   ----------- ---------------------------- 17/59 [pillow]\n",
+-      "   ----------- ---------------------------- 17/59 [pillow]\n",
+-      "   ----------- ---------------------------- 17/59 [pillow]\n",
+-      "   ----------- ---------------------------- 17/59 [pillow]\n",
+-      "   ----------- ---------------------------- 17/59 [pillow]\n",
+-      "   ----------- ---------------------------- 17/59 [pillow]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 18/59 [numpy]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------ --------------------------- 19/59 [networkx]\n",
+-      "   ------------- -------------------------- 20/59 [multidict]\n",
+-      "   -------------- ------------------------- 22/59 [mdurl]\n",
+-      "   ----------------- ---------------------- 26/59 [fsspec]\n",
+-      "   ----------------- ---------------------- 26/59 [fsspec]\n",
+-      "   ----------------- ---------------------- 26/59 [fsspec]\n",
+-      "   ----------------- ---------------------- 26/59 [fsspec]\n",
+-      "   ------------------ --------------------- 28/59 [filelock]\n",
+-      "   ------------------- -------------------- 29/59 [docstring-parser]\n",
+-      "   -------------------- ------------------- 30/59 [dill]\n",
+-      "   -------------------- ------------------- 30/59 [dill]\n",
+-      "   -------------------- ------------------- 30/59 [dill]\n",
+-      "   -------------------- ------------------- 30/59 [dill]\n",
+-      "   --------------------- ------------------ 31/59 [attrs]\n",
+-      "   ---------------------- ----------------- 33/59 [yarl]\n",
+-      "   ----------------------- ---------------- 34/59 [tyro]\n",
+-      "   ----------------------- ---------------- 34/59 [tyro]\n",
+-      "   ----------------------- ---------------- 34/59 [tyro]\n",
+-      "   ----------------------- ---------------- 34/59 [tyro]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ----------------------- ---------------- 35/59 [pandas]\n",
+-      "   ------------------------ --------------- 36/59 [multiprocess]\n",
+-      "   ------------------------ --------------- 36/59 [multiprocess]\n",
+-      "   ------------------------ --------------- 36/59 [multiprocess]\n",
+-      "   ------------------------- -------------- 37/59 [markdown-it-py]\n",
+-      "   ------------------------- -------------- 37/59 [markdown-it-py]\n",
+-      "   ------------------------- -------------- 37/59 [markdown-it-py]\n",
+-      "   ------------------------- -------------- 37/59 [markdown-it-py]\n",
+-      "   ------------------------- -------------- 37/59 [markdown-it-py]\n",
+-      "   ------------------------- -------------- 38/59 [jinja2]\n",
+-      "   ------------------------- -------------- 38/59 [jinja2]\n",
+-      "   --------------------------- ------------ 40/59 [aiosignal]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   --------------------------- ------------ 41/59 [torch]\n",
+-      "   ---------------------------- ----------- 42/59 [rich]\n",
+-      "   ---------------------------- ----------- 42/59 [rich]\n",
+-      "   ---------------------------- ----------- 42/59 [rich]\n",
+-      "   ---------------------------- ----------- 42/59 [rich]\n",
+-      "   ---------------------------- ----------- 42/59 [rich]\n",
+-      "   ---------------------------- ----------- 42/59 [rich]\n",
+-      "   ----------------------------- ---------- 43/59 [aiohttp]\n",
+-      "   ----------------------------- ---------- 43/59 [aiohttp]\n",
+-      "   ----------------------------- ---------- 43/59 [aiohttp]\n",
+-      "   ----------------------------- ---------- 43/59 [aiohttp]\n",
+-      "   ----------------------------- ---------- 43/59 [aiohttp]\n",
+-      "   ----------------------------- ---------- 44/59 [xformers]\n",
+-      "   ----------------------------- ---------- 44/59 [xformers]\n",
+-      "   ----------------------------- ---------- 44/59 [xformers]\n",
+-      "   ----------------------------- ---------- 44/59 [xformers]\n",
+-      "   ----------------------------- ---------- 44/59 [xformers]\n",
+-      "   ------------------------------ --------- 45/59 [typer]\n",
+-      "   ------------------------------ --------- 45/59 [typer]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   ------------------------------- -------- 46/59 [torchvision]\n",
+-      "   -------------------------------- ------- 48/59 [bitsandbytes]\n",
+-      "   -------------------------------- ------- 48/59 [bitsandbytes]\n",
+-      "   -------------------------------- ------- 48/59 [bitsandbytes]\n",
+-      "   -------------------------------- ------- 48/59 [bitsandbytes]\n",
+-      "   -------------------------------- ------- 48/59 [bitsandbytes]\n",
+-      "   -------------------------------- ------- 48/59 [bitsandbytes]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 49/59 [huggingface_hub]\n",
+-      "   --------------------------------- ------ 50/59 [tokenizers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ---------------------------------- ----- 51/59 [diffusers]\n",
+-      "   ----------------------------------- ---- 52/59 [datasets]\n",
+-      "   ----------------------------------- ---- 52/59 [datasets]\n",
+-      "   ----------------------------------- ---- 52/59 [datasets]\n",
+-      "   ----------------------------------- ---- 52/59 [datasets]\n",
+-      "   ----------------------------------- ---- 52/59 [datasets]\n",
+-      "   ----------------------------------- ---- 52/59 [datasets]\n",
+-      "   ----------------------------------- ---- 52/59 [datasets]\n",
+-      "   ----------------------------------- ---- 52/59 [datasets]\n",
+-      "   ----------------------------------- ---- 52/59 [datasets]\n",
+-      "   ----------------------------------- ---- 53/59 [accelerate]\n",
+-      "   ----------------------------------- ---- 53/59 [accelerate]\n",
+-      "   ----------------------------------- ---- 53/59 [accelerate]\n",
+-      "   ----------------------------------- ---- 53/59 [accelerate]\n",
+-      "   ----------------------------------- ---- 53/59 [accelerate]\n",
+-      "   ----------------------------------- ---- 53/59 [accelerate]\n",
+-      "   ----------------------------------- ---- 53/59 [accelerate]\n",
+-      "   ----------------------------------- ---- 53/59 [accelerate]\n",
+-      "   ----------------------------------- ---- 53/59 [accelerate]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------ --- 54/59 [transformers]\n",
+-      "   ------------------------------------- -- 55/59 [trl]\n",
+-      "   ------------------------------------- -- 55/59 [trl]\n",
+-      "   ------------------------------------- -- 55/59 [trl]\n",
+-      "   ------------------------------------- -- 55/59 [trl]\n",
+-      "   ------------------------------------- -- 55/59 [trl]\n",
+-      "   ------------------------------------- -- 55/59 [trl]\n",
+-      "   ------------------------------------- -- 55/59 [trl]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   ------------------------------------- -- 56/59 [peft]\n",
+-      "   -------------------------------------- - 57/59 [unsloth_zoo]\n",
+-      "   -------------------------------------- - 57/59 [unsloth_zoo]\n",
+-      "   -------------------------------------- - 57/59 [unsloth_zoo]\n",
+-      "   -------------------------------------- - 57/59 [unsloth_zoo]\n",
+-      "   -------------------------------------- - 57/59 [unsloth_zoo]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------  58/59 [unsloth]\n",
+-      "   ---------------------------------------- 59/59 [unsloth]\n",
+-      "\n",
+-      "Successfully installed MarkupSafe-3.0.3 accelerate-1.13.0 aiohappyeyeballs-2.6.1 aiohttp-3.13.4 aiosignal-1.4.0 attrs-26.1.0 bitsandbytes-0.49.2 cut_cross_entropy-25.1.1 datasets-4.3.0 diffusers-0.37.1 dill-0.4.0 docstring-parser-0.17.0 filelock-3.25.2 frozenlist-1.8.0 fsspec-2025.9.0 hf-xet-1.4.2 hf_transfer-0.1.9 huggingface_hub-1.8.0 importlib-metadata-9.0.0 jinja2-3.1.6 markdown-it-py-4.0.0 mdurl-0.1.2 mpmath-1.3.0 msgspec-0.20.0 multidict-6.7.1 multiprocess-0.70.16 networkx-3.6.1 numpy-2.4.3 pandas-3.0.1 peft-0.18.1 pillow-12.1.1 propcache-0.4.1 pyarrow-23.0.1 pyyaml-6.0.3 regex-2026.3.32 rich-14.3.3 safetensors-0.7.0 sentencepiece-0.2.1 setuptools-82.0.1 shellingham-1.5.4 sympy-1.14.0 tokenizers-0.22.2 torch-2.10.0 torchao-0.16.0 torchvision-0.25.0 transformers-5.3.0 triton-windows-3.6.0.post26 trl-0.24.0 typeguard-4.5.1 typer-0.24.1 tyro-1.0.11 tzdata-2025.3 unsloth-2026.3.17 unsloth_zoo-2026.3.6 wheel-0.46.3 xformers-0.0.35 xxhash-3.6.0 yarl-1.23.0 zipp-3.23.0\n"
+-     ]
+-    },
+-    {
+-     "name": "stderr",
+-     "output_type": "stream",
+-     "text": [
+-      "\n",
+-      "[notice] A new release of pip is available: 25.3 -> 26.0.1\n",
+-      "[notice] To update, run: python.exe -m pip install --upgrade pip\n"
+-     ]
+-    },
+-    {
+-     "name": "stdout",
+-     "output_type": "stream",
+-     "text": [
+-      "Defaulting to user installation because normal site-packages is not writeable\n",
+-      "Requirement already satisfied: transformers in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (5.3.0)\n",
+-      "Requirement already satisfied: datasets in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (4.3.0)\n",
+-      "Requirement already satisfied: trl in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (0.24.0)\n",
+-      "Requirement already satisfied: peft in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (0.18.1)\n",
+-      "Requirement already satisfied: accelerate in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (1.13.0)\n",
+-      "Requirement already satisfied: bitsandbytes in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (0.49.2)\n",
+-      "Requirement already satisfied: huggingface_hub in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (1.8.0)\n",
+-      "Requirement already satisfied: numpy>=1.17 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from transformers) (2.4.3)\n",
+-      "Requirement already satisfied: packaging>=20.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from transformers) (26.0)\n",
+-      "Requirement already satisfied: pyyaml>=5.1 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from transformers) (6.0.3)\n",
+-      "Requirement already satisfied: regex!=2019.12.17 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from transformers) (2026.3.32)\n",
+-      "Requirement already satisfied: tokenizers<=0.23.0,>=0.22.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from transformers) (0.22.2)\n",
+-      "Requirement already satisfied: typer in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from transformers) (0.24.1)\n",
+-      "Requirement already satisfied: safetensors>=0.4.3 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from transformers) (0.7.0)\n",
+-      "Requirement already satisfied: tqdm>=4.27 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from transformers) (4.67.3)\n",
+-      "Requirement already satisfied: filelock>=3.10.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from huggingface_hub) (3.25.2)\n",
+-      "Requirement already satisfied: fsspec>=2023.5.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from huggingface_hub) (2025.9.0)\n",
+-      "Requirement already satisfied: hf-xet<2.0.0,>=1.4.2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from huggingface_hub) (1.4.2)\n",
+-      "Requirement already satisfied: httpx<1,>=0.23.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from huggingface_hub) (0.28.1)\n",
+-      "Requirement already satisfied: typing-extensions>=4.1.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from huggingface_hub) (4.15.0)\n",
+-      "Requirement already satisfied: anyio in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpx<1,>=0.23.0->huggingface_hub) (4.13.0)\n",
+-      "Requirement already satisfied: certifi in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpx<1,>=0.23.0->huggingface_hub) (2026.2.25)\n",
+-      "Requirement already satisfied: httpcore==1.* in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpx<1,>=0.23.0->huggingface_hub) (1.0.9)\n",
+-      "Requirement already satisfied: idna in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpx<1,>=0.23.0->huggingface_hub) (3.11)\n",
+-      "Requirement already satisfied: h11>=0.16 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from httpcore==1.*->httpx<1,>=0.23.0->huggingface_hub) (0.16.0)\n",
+-      "Requirement already satisfied: pyarrow>=21.0.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from datasets) (23.0.1)\n",
+-      "Requirement already satisfied: dill<0.4.1,>=0.3.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from datasets) (0.4.0)\n",
+-      "Requirement already satisfied: pandas in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from datasets) (3.0.1)\n",
+-      "Requirement already satisfied: requests>=2.32.2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from datasets) (2.33.0)\n",
+-      "Requirement already satisfied: xxhash in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from datasets) (3.6.0)\n",
+-      "Requirement already satisfied: multiprocess<0.70.17 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from datasets) (0.70.16)\n",
+-      "Requirement already satisfied: aiohttp!=4.0.0a0,!=4.0.0a1 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from fsspec[http]<=2025.9.0,>=2023.1.0->datasets) (3.13.4)\n",
+-      "Requirement already satisfied: psutil in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from peft) (7.2.2)\n",
+-      "Requirement already satisfied: torch>=1.13.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from peft) (2.10.0)\n",
+-      "Requirement already satisfied: sympy>=1.13.3 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from torch>=1.13.0->peft) (1.14.0)\n",
+-      "Requirement already satisfied: networkx>=2.5.1 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from torch>=1.13.0->peft) (3.6.1)\n",
+-      "Requirement already satisfied: jinja2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from torch>=1.13.0->peft) (3.1.6)\n",
+-      "Requirement already satisfied: setuptools in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from torch>=1.13.0->peft) (82.0.1)\n",
+-      "Requirement already satisfied: aiohappyeyeballs>=2.5.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets) (2.6.1)\n",
+-      "Requirement already satisfied: aiosignal>=1.4.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets) (1.4.0)\n",
+-      "Requirement already satisfied: attrs>=17.3.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets) (26.1.0)\n",
+-      "Requirement already satisfied: frozenlist>=1.1.1 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets) (1.8.0)\n",
+-      "Requirement already satisfied: multidict<7.0,>=4.5 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets) (6.7.1)\n",
+-      "Requirement already satisfied: propcache>=0.2.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets) (0.4.1)\n",
+-      "Requirement already satisfied: yarl<2.0,>=1.17.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from aiohttp!=4.0.0a0,!=4.0.0a1->fsspec[http]<=2025.9.0,>=2023.1.0->datasets) (1.23.0)\n",
+-      "Requirement already satisfied: charset_normalizer<4,>=2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from requests>=2.32.2->datasets) (3.4.6)\n",
+-      "Requirement already satisfied: urllib3<3,>=1.26 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from requests>=2.32.2->datasets) (2.6.3)\n",
+-      "Requirement already satisfied: mpmath<1.4,>=1.1.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from sympy>=1.13.3->torch>=1.13.0->peft) (1.3.0)\n",
+-      "Requirement already satisfied: colorama in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from tqdm>=4.27->transformers) (0.4.6)\n",
+-      "Requirement already satisfied: MarkupSafe>=2.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from jinja2->torch>=1.13.0->peft) (3.0.3)\n",
+-      "Requirement already satisfied: python-dateutil>=2.8.2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from pandas->datasets) (2.9.0.post0)\n",
+-      "Requirement already satisfied: tzdata in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from pandas->datasets) (2025.3)\n",
+-      "Requirement already satisfied: six>=1.5 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from python-dateutil>=2.8.2->pandas->datasets) (1.17.0)\n",
+-      "Requirement already satisfied: click>=8.2.1 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from typer->transformers) (8.3.1)\n",
+-      "Requirement already satisfied: shellingham>=1.3.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from typer->transformers) (1.5.4)\n",
+-      "Requirement already satisfied: rich>=12.3.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from typer->transformers) (14.3.3)\n",
+-      "Requirement already satisfied: annotated-doc>=0.0.2 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from typer->transformers) (0.0.4)\n",
+-      "Requirement already satisfied: markdown-it-py>=2.2.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from rich>=12.3.0->typer->transformers) (4.0.0)\n",
+-      "Requirement already satisfied: pygments<3.0.0,>=2.13.0 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from rich>=12.3.0->typer->transformers) (2.19.2)\n",
+-      "Requirement already satisfied: mdurl~=0.1 in c:\\users\\vedan\\appdata\\roaming\\python\\python314\\site-packages (from markdown-it-py>=2.2.0->rich>=12.3.0->typer->transformers) (0.1.2)\n",
+-      "✅ All packages installed successfully\n"
+-     ]
+-    },
+-    {
+-     "name": "stderr",
+-     "output_type": "stream",
+-     "text": [
+-      "\n",
+-      "[notice] A new release of pip is available: 25.3 -> 26.0.1\n",
+-      "[notice] To update, run: python.exe -m pip install --upgrade pip\n"
+-     ]
+-    }
+-   ],
++   "outputs": [],
+    "source": [
+     "# This takes 2-3 minutes\n",
+-    "!pip install unsloth\n",
+-    "!pip install transformers datasets trl peft accelerate bitsandbytes huggingface_hub\n",
+-    "print('✅ All packages installed successfully')"
++    "!pip install -q unsloth\n",
++    "print('✅ All packages installed successfully')\n"
+    ]
+   },
+   {
+@@ -1421,18 +50,9 @@
+   },
+   {
+    "cell_type": "code",
+-   "execution_count": 1,
++   "execution_count": null,
+    "metadata": {},
+-   "outputs": [
+-    {
+-     "name": "stdout",
+-     "output_type": "stream",
+-     "text": [
+-      "❌ No GPU found!\n",
+-      "Go to Runtime → Change runtime type → T4 GPU\n"
+-     ]
+-    }
+-   ],
++   "outputs": [],
+    "source": [
+     "import torch\n",
+     "\n",
+@@ -1446,13 +66,6 @@
+     "    print('Go to Runtime → Change runtime type → T4 GPU')"
+    ]
+   },
+-  {
+-   "cell_type": "code",
+-   "execution_count": null,
+-   "metadata": {},
+-   "outputs": [],
+-   "source": []
+-  },
+   {
+    "cell_type": "markdown",
+    "metadata": {},
+@@ -1576,7 +189,7 @@
+     "dataset = load_dataset('json', data_files='dataset.jsonl', split='train')\n",
+     "print(f'✅ Dataset loaded: {len(dataset)} training examples')\n",
+     "print('\\nSample entry preview:')\n",
+-    "print(dataset[0]['messages'][0])  # Show first message of first example"
++    "print(dataset[0]['messages'][1])  # first user message of first example"
+    ]
+   },
+   {
+@@ -1587,10 +200,10 @@
+    "source": [
+     "from unsloth.chat_templates import get_chat_template\n",
+     "\n",
+-    "# Apply Llama 3 chat template to tokenizer\n",
++    "# Apply Llama 3.1 chat template to tokenizer\n",
+     "tokenizer = get_chat_template(\n",
+     "    tokenizer,\n",
+-    "    chat_template='llama-3',\n",
++    "    chat_template='llama-3.1',\n",
+     ")\n",
+     "\n",
+     "def format_conversations(examples):\n",
+@@ -1609,7 +222,7 @@
+     "# Format the dataset\n",
+     "dataset = dataset.map(format_conversations, batched=True)\n",
+     "\n",
+-    "print('✅ Dataset formatted with Llama 3 chat template')\n",
++    "print('✅ Dataset formatted with Llama 3.1 chat template')\n",
+     "print(f'\\nFormatted example preview (first 400 chars):')\n",
+     "print(dataset[0]['text'][:400])"
+    ]
+@@ -1628,27 +241,26 @@
+    "metadata": {},
+    "outputs": [],
+    "source": [
+-    "from trl import SFTTrainer\n",
+-    "from transformers import TrainingArguments\n",
++    "from trl import SFTTrainer, SFTConfig\n",
+     "from unsloth import is_bfloat16_supported\n",
++    "from unsloth.chat_templates import train_on_responses_only\n",
+     "\n",
+     "trainer = SFTTrainer(\n",
+     "    model=model,\n",
+     "    tokenizer=tokenizer,\n",
+     "    train_dataset=dataset,\n",
+-    "    dataset_text_field='text',\n",
+-    "    max_seq_length=max_seq_length,\n",
+-    "    dataset_num_proc=2,\n",
+-    "    packing=False,\n",
+-    "    args=TrainingArguments(\n",
++    "    args=SFTConfig(\n",
++    "        dataset_text_field='text',\n",
++    "        dataset_num_proc=2,\n",
++    "        packing=False,\n",
+     "        per_device_train_batch_size=2,\n",
+     "        gradient_accumulation_steps=4,\n",
+-    "        warmup_steps=5,\n",
+-    "        num_train_epochs=3,           # 3 full passes through dataset\n",
++    "        warmup_steps=3,\n",
++    "        num_train_epochs=5,           # small dataset -> a few more passes\n",
+     "        learning_rate=2e-4,\n",
+     "        fp16=not is_bfloat16_supported(),\n",
+     "        bf16=is_bfloat16_supported(),\n",
+-    "        logging_steps=5,\n",
++    "        logging_steps=1,              # only a handful of steps in total, so log every one\n",
+     "        optim='adamw_8bit',\n",
+     "        weight_decay=0.01,\n",
+     "        lr_scheduler_type='linear',\n",
+@@ -1658,7 +270,14 @@
+     "    ),\n",
+     ")\n",
+     "\n",
+-    "print('✅ Trainer configured and ready!')"
++    "# Only learn from the assistant's replies, not from the system prompt / user turns\n",
++    "trainer = train_on_responses_only(\n",
++    "    trainer,\n",
++    "    instruction_part='<|start_header_id|>user<|end_header_id|>\\n\\n',\n",
++    "    response_part='<|start_header_id|>assistant<|end_header_id|>\\n\\n',\n",
++    ")\n",
++    "\n",
++    "print('✅ Trainer configured and ready!')\n"
+    ]
+   },
+   {
+@@ -1701,13 +320,6 @@
+     "## Step 9 — Test Your Fine-tuned Model"
+    ]
+   },
+-  {
+-   "cell_type": "code",
+-   "execution_count": null,
+-   "metadata": {},
+-   "outputs": [],
+-   "source": []
+-  },
+   {
+    "cell_type": "code",
+    "execution_count": null,
+@@ -1716,13 +328,12 @@
+    "source": [
+     "FastLanguageModel.for_inference(model)  # Enable fast inference mode\n",
+     "\n",
+-    "SYSTEM_PROMPT = \"\"\"You are a smart AI tutor with two modes:\n",
+-    "MODE 1 - SOCRATIC: For conceptual/theory questions (What is X, Explain X, Why does X) — guide with hints and questions, never give direct answers.\n",
+-    "MODE 2 - DIRECT: For coding and math questions (Write X, Solve X, Implement X) — provide complete working solutions with explanations.\"\"\"\n",
++    "# Must be identical to the system prompt in dataset.jsonl and training/Modelfile\n",
++    "SYSTEM_PROMPT = \"You are a smart AI tutor. For conceptual and theory questions, use the Socratic method \\u2014 guide with hints and questions, never give the answer directly. For coding and math questions, provide complete, working solutions with clear step-by-step explanations.\"\n",
+     "\n",
+-    "def ask_tutor(question, difficulty='intermediate'):\n",
++    "def ask_tutor(question, difficulty='intermediate'):  # difficulty is only used by the app, not in training\n",
+     "    messages = [\n",
+-    "        {'role': 'system', 'content': SYSTEM_PROMPT + f'\\nDifficulty: {difficulty}'},\n",
++    "        {'role': 'system', 'content': SYSTEM_PROMPT},\n",
+     "        {'role': 'user',   'content': question},\n",
+     "    ]\n",
+     "    inputs = tokenizer.apply_chat_template(\n",
+@@ -1835,26 +446,30 @@
+     "---\n",
+     "## Step 11 — Run Locally with Ollama\n",
+     "\n",
+-    "After downloading the `.gguf` file from Colab:\n",
++    "After downloading `unsloth.Q4_K_M.gguf` from Colab:\n",
+     "\n",
+     "```bash\n",
+-    "# 1. Install Ollama from https://ollama.com\n",
++    "# 1. Install Ollama from https://ollama.com  (the desktop app / service starts the server for you;\n",
++    "#    otherwise run `ollama serve` in a separate terminal and leave it running)\n",
+     "\n",
+-    "# 2. Create a Modelfile (plain text file, no extension)\n",
+-    "FROM ./socratic-tutor-gguf/unsloth.Q4_K_M.gguf\n",
+-    "SYSTEM \"You are a smart AI tutor. For coding/math questions give full working solutions. For theory/concept questions use Socratic method — guide with hints and questions.\"\n",
+-    "PARAMETER temperature 0.7\n",
+-    "PARAMETER top_p 0.9\n",
++    "# 2. Put the file where the repo's Modelfile expects it:\n",
++    "#      training/socratic-tutor-gguf/unsloth.Q4_K_M.gguf\n",
+     "\n",
+-    "# 3. Create and run the model\n",
+-    "ollama create socratic-tutor -f Modelfile\n",
+-    "ollama serve\n",
++    "# 3. From the repo root, create the model (the repo's training/Modelfile already contains the\n",
++    "#    Llama 3.1 chat TEMPLATE, stop tokens and the same system prompt used in training)\n",
++    "ollama create socratic-tutor -f training/Modelfile\n",
+     "\n",
+-    "# 4. Test it directly\n",
+-    "ollama run socratic-tutor\n",
++    "# 4. Smoke-test it\n",
++    "ollama run socratic-tutor \"What is recursion?\"\n",
++    "\n",
++    "# 5. Start the app backend (new terminal, from backend/)\n",
++    "pip install -r requirements.txt\n",
++    "uvicorn backend_main:app --reload --port 8000\n",
+     "```\n",
+     "\n",
+-    "Your FastAPI backend (`backend_main.py`) already points to `http://localhost:11434` — so once `ollama serve` is running, your full app works automatically!\n",
++    "The backend talks to Ollama at `http://localhost:11434` and expects a model named `socratic-tutor` (override with `OLLAMA_MODEL`).\n",
++    "\n",
++    "> ⚠️ Do **not** use a Modelfile without the `TEMPLATE`/`stop` lines — Ollama then sends raw text instead of the Llama 3.1 chat format the model was trained on.\n",
+     "\n",
+     "---\n",
+     "## Summary\n",
+@@ -1863,9 +478,9 @@
+     "|---|---|\n",
+     "| `dataset.jsonl` | Training data — paste into Colab upload |\n",
+     "| `socratic-tutor-gguf/*.gguf` | Your trained model — download from Colab |\n",
+-    "| `Modelfile` | Tells Ollama how to run your model |\n",
+-    "| `backend_main.py` | FastAPI server — calls Ollama |\n",
+-    "| `SocraticTutor.jsx` | React frontend — chat interface |"
++    "| `training/Modelfile` | Tells Ollama how to run your model |\n",
++    "| `backend/backend_main.py` | FastAPI server — calls Ollama |\n",
++    "| `frontend/src/SocraticTutor.jsx` | React frontend — chat interface |"
+    ]
+   }
+  ],
+diff --git a/training/validate_dataset.py b/training/validate_dataset.py
+new file mode 100644
+index 0000000..fe0d871
+--- /dev/null
++++ b/training/validate_dataset.py
+@@ -0,0 +1,32 @@
++"""Sanity-check dataset.jsonl before spending Colab time:  python training/validate_dataset.py"""
++import json, sys, collections, pathlib
++
++path = pathlib.Path(__file__).with_name("dataset.jsonl")
++errors, systems, questions = [], collections.Counter(), collections.Counter()
++rows = 0
++for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
++    if not line.strip():
++        continue
++    rows += 1
++    try:
++        msgs = json.loads(line)["messages"]
++    except Exception as e:  # noqa: BLE001
++        errors.append(f"line {n}: invalid JSON/shape ({e})"); continue
++    roles = [m.get("role") for m in msgs]
++    if roles != ["system", "user", "assistant"]:
++        errors.append(f"line {n}: expected system/user/assistant, got {roles}")
++        continue
++    if any(not str(m.get("content", "")).strip() for m in msgs):
++        errors.append(f"line {n}: empty message content")
++    systems[msgs[0]["content"]] += 1
++    questions[msgs[1]["content"].strip().lower()] += 1
++
++dupes = [q for q, c in questions.items() if c > 1]
++if len(systems) > 1: errors.append(f"{len(systems)} different system prompts (should be exactly 1)")
++if dupes: errors.append(f"duplicate questions: {dupes}")
++print(f"{rows} examples")
++if rows < 100:
++    print("WARNING: <100 examples is very small; expect weak/inconsistent behaviour. Aim for 200-500.")
++if errors:
++    print("\n".join("ERROR " + e for e in errors)); sys.exit(1)
++print("OK")
