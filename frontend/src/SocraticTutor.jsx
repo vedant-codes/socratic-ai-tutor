@@ -144,11 +144,12 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
       // Update student profile display
       if (data.student_profile) setStudentProfile(data.student_profile);
 
-      setMessages([...updated, {
+      const nextMessages = [...updated, {
         role:    "assistant",
         content: data.response,
         type:    "hint",
-      }]);
+      }];
+      setMessages(nextMessages);
 
       // Persist to Supabase
       if (onPersistSession && data.session_id) {
@@ -157,7 +158,7 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
           topic:       data.student_profile?.topic || "Unknown",
           difficulty:  data.difficulty || difficulty,
           hint_level:  data.hint_level || 0,
-          messages:    [...apiMessages, { role:"user", content:userMessage }, { role:"assistant", content:data.response }],
+          messages:    nextMessages.map(({ role, content }) => ({ role, content })),
           is_solved:   false,
         });
       }
@@ -248,7 +249,9 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ session_id: sessionId }),
         });
-      } catch {}
+      } catch {
+        // Ignore reset network errors
+      }
     }
     setMessages([]);
     setHintLevel(0);

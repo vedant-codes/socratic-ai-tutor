@@ -11,26 +11,14 @@ const ASCII_LOGO = `
  ███████║╚██████╔╝╚██████╗██║  ██║██║  ██║   ██║   ██║╚██████╗
  ╚══════╝ ╚═════╝  ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝   ╚═╝ ╚═════╝`.trim();
 
-// ── Typewriter hook ───────────────────────────────────────────────
-function useTypewriter(text, speed = 18, startDelay = 0) {
-  const [displayed, setDisplayed] = useState("");
-  const [done, setDone] = useState(false);
-  useEffect(() => {
-    setDisplayed("");
-    setDone(false);
-    let i = 0;
-    const timer = setTimeout(() => {
-      const iv = setInterval(() => {
-        i++;
-        setDisplayed(text.slice(0, i));
-        if (i >= text.length) { clearInterval(iv); setDone(true); }
-      }, speed);
-      return () => clearInterval(iv);
-    }, startDelay);
-    return () => clearTimeout(timer);
-  }, [text]);
-  return { displayed, done };
-}
+// ── Boot sequence messages ────────────────────────────────────────
+const BOOT_MESSAGES = [
+  { text:"Initializing SocraticBot v2.0 ...", delay:0 },
+  { text:"Loading pedagogical engine ............ [OK]", delay:320 },
+  { text:"Connecting knowledge base ............. [OK]", delay:580 },
+  { text:"Adaptive tutoring system ready ........ [OK]", delay:860 },
+  { text:"Awaiting user authentication ...", delay:1100 },
+];
 
 // ── Blinking cursor ───────────────────────────────────────────────
 function Cursor({ active = true }) {
@@ -103,23 +91,23 @@ export default function AuthPage({ onAuth }) {
   const [logLines, setLogLines]   = useState([]);
 
   // ── Boot sequence ───────────────────────────────────────────────
-  const bootMessages = [
-    { text:"Initializing SocraticBot v2.0 ...", delay:0 },
-    { text:"Loading pedagogical engine ............ [OK]", delay:320 },
-    { text:"Connecting knowledge base ............. [OK]", delay:580 },
-    { text:"Adaptive tutoring system ready ........ [OK]", delay:860 },
-    { text:"Awaiting user authentication ...", delay:1100 },
-  ];
-
   useEffect(() => {
-    bootMessages.forEach(({ text, delay }) => {
-      setTimeout(() => {
+    const timers = [];
+    BOOT_MESSAGES.forEach(({ text, delay }) => {
+      const t = setTimeout(() => {
         setLogLines(prev => [...prev, text]);
         if (delay === 1100) {
-          setTimeout(() => { setBootDone(true); setTimeout(() => setShowForm(true), 300); }, 500);
+          const tBoot = setTimeout(() => {
+            setBootDone(true);
+            const tForm = setTimeout(() => setShowForm(true), 300);
+            timers.push(tForm);
+          }, 500);
+          timers.push(tBoot);
         }
       }, delay);
+      timers.push(t);
     });
+    return () => timers.forEach(clearTimeout);
   }, []);
 
   // ── Helpers ─────────────────────────────────────────────────────
@@ -161,7 +149,7 @@ export default function AuthPage({ onAuth }) {
         setTimeout(() => onAuth(data.user), 800);
 
       } else if (mode === "register") {
-        const { data, error } = await signUpEmail(email, password, username);
+        const { error } = await signUpEmail(email, password, username);
         if (error) throw error;
         setStatus({ text:"Account created. Check your email to confirm, then login.", type:"success" });
         setTimeout(() => switchMode("login"), 2500);
@@ -195,9 +183,9 @@ export default function AuthPage({ onAuth }) {
   }
 
   const modeConfig = {
-    login:    { title:"USER LOGIN",          cmd:"auth.login()",   btn:"LOGIN",         sub:"register" },
-    register: { title:"NEW USER REGISTRATION", cmd:"auth.register()", btn:"CREATE ACCOUNT", sub:"login" },
-    forgot:   { title:"PASSWORD RECOVERY",   cmd:"auth.reset()",   btn:"SEND RESET LINK", sub:"login" },
+    login:    { title:"USER LOGIN",            cmd:"auth.login()",    btn:"LOGIN",           sub:"register" },
+    register: { title:"NEW USER REGISTRATION", cmd:"auth.register()", btn:"CREATE ACCOUNT",  sub:"login" },
+    forgot:   { title:"PASSWORD RECOVERY",     cmd:"auth.reset()",    btn:"SEND RESET LINK", sub:"login" },
   };
   const cfg = modeConfig[mode];
 
