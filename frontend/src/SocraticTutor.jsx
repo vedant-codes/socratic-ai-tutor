@@ -1,7 +1,11 @@
 import { useState, useRef, useEffect } from "react";
 
-// ─── YOUR FASTAPI BACKEND URL ─────────────────────────────────────────────────
-const BACKEND_URL = "http://localhost:8000";
+// ─── FASTAPI BACKEND URL (override with VITE_BACKEND_URL in frontend/.env) ────
+const BACKEND_URL = (import.meta.env.VITE_BACKEND_URL || "http://localhost:8000").replace(/\/$/, "");
+const REQUEST_TIMEOUT_MS = 300_000; // local models on CPU can be slow
+// ngrok's free tier shows an HTML warning page to browsers unless this header is sent.
+// Harmless for any other host.
+const JSON_HEADERS = { "Content-Type": "application/json", "ngrok-skip-browser-warning": "1" };
 
 // ─── CONSTANTS ────────────────────────────────────────────────────────────────
 const MAX_HINTS = 6;
@@ -21,6 +25,45 @@ const DIFFICULTY_CONFIG = {
 };
 
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
+// FastAPI returns `detail` as a string for our errors but as an array for validation errors.
+async function readError(res) {
+  try {
+    const body = await res.json();
+    if (typeof body.detail === "string") return body.detail;
+    if (Array.isArray(body.detail)) return body.detail.map((d) => d.msg).join("; ");
+  } catch { /* body was not JSON */ }
+  return `Backend error (${res.status})`;
+}
+
+function networkMessage(err) {
+  if (err?.name === "TimeoutError" || err?.name === "AbortError")
+    return "The model took too long to respond. Try again, or use a smaller model.";
+  if (err instanceof TypeError)
+    return `Could not reach the backend at ${BACKEND_URL}. Is uvicorn running on port 8000?`;
+  return err?.message || "Something went wrong.";
+}
+
+// Messages as the API / Supabase store them (no UI-only fields, no error bubbles).
+function toApiMessages(msgs) {
+  return msgs
+    .filter((m) => !m.isError && m.content)
+    .map((m) => ({ role: m.role, content: m.isNextHint ? "Please give me the next hint." : m.content }));
+}
+
+// Normalise a Supabase row into what the sidebar renders.
+function dbSessionToItem(row) {
+  const msgs = Array.isArray(row.messages) ? row.messages : [];
+  const firstUser = msgs.find((m) => m.role === "user")?.content || row.topic || "Session";
+  return {
+    id: row.id,
+    preview: firstUser.slice(0, 36),
+    difficulty: row.difficulty || "intermediate",
+    time: row.updated_at
+      ? new Date(row.updated_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : "",
+    row,
+  };
+}
 function detectCode(text) {
   return /```|function |def |class |import |#include|SELECT |var |let |const /.test(text);
 }
@@ -72,7 +115,10 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
   const [isCode, setIsCode]                   = useState(false);
   const [sidebarOpen, setSidebarOpen]         = useState(true);
   const [sessionHistory, setSessionHistory]   = useState([]);
-  const allSessions = [...sessionHistory, ...dbSessions.filter(s => !sessionHistory.find(l => l.id === s.id))];
+  const allSessions = [
+    ...sessionHistory,
+    ...dbSessions.filter((r) => !sessionHistory.find((l) => l.id === r.id)).map(dbSessionToItem),
+  ];
   const [showWelcome, setShowWelcome]         = useState(true);
   const [studentProfile, setStudentProfile]   = useState(null);
   const [backendStatus, setBackendStatus]     = useState("checking"); // checking | online | offline
@@ -86,9 +132,10 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
 
   async function checkBackend() {
     try {
-      const res = await fetch(`${BACKEND_URL}/health`, { signal: AbortSignal.timeout(5000) });
+      const res = await fetch(`${BACKEND_URL}/health`, { headers: { "ngrok-skip-browser-warning": "1" }, signal: AbortSignal.timeout(8000) });
       const data = await res.json();
-      setBackendStatus(data.status === "healthy" ? "online" : "offline");
+      if (data.status === "healthy") setBackendStatus("online");
+      else setBackendStatus(data.ollama ? "no-model" : "no-ollama");
     } catch {
       setBackendStatus("offline");
     }
@@ -103,9 +150,27 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
     }
   }, [input]);
 
+  // ── Persist to Supabase (never lets a DB failure break the chat) ────────────
+  async function persist(id, msgs, level, solved, topic, diff) {
+    if (!onPersistSession || !id) return;
+    try {
+      const { error } = (await onPersistSession({
+        session_id: id,
+        topic:      topic || "Unknown",
+        difficulty: diff || difficulty,
+        hint_level: level,
+        messages:   toApiMessages(msgs),
+        is_solved:  solved,
+      })) || {};
+      if (error) console.warn("Could not save session:", error.message || error);
+    } catch (e) {
+      console.warn("Could not save session:", e);
+    }
+  }
+
   // ── SEND MESSAGE → POST /ask ────────────────────────────────────────────────
   async function sendMessage(userMessage) {
-    if (!userMessage.trim()) return;
+    if (!userMessage.trim() || loading) return;
     setShowWelcome(false);
     setLoading(true);
 
@@ -122,46 +187,32 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
     try {
       const res = await fetch(`${BACKEND_URL}/ask`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: JSON_HEADERS,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         body: JSON.stringify({
           session_id:  sessionId,
           message:     userMessage,
           difficulty:  difficulty,
           attempt:     isCode ? userMessage : "",
+          // lets the backend rebuild the session if it restarted or this was loaded from history
+          history:     toApiMessages(messages).slice(-12),
+          hint_level:  hintLevel,
         }),
       });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Backend error");
-      }
-
+      if (!res.ok) throw new Error(await readError(res));
       const data = await res.json();
 
-      // Save session ID from backend
       if (data.session_id) setSessionId(data.session_id);
-
-      // Update student profile display
       if (data.student_profile) setStudentProfile(data.student_profile);
+      if (typeof data.hint_level === "number") setHintLevel(data.hint_level);
 
-      const nextMessages = [...updated, {
-        role:    "assistant",
-        content: data.response,
-        type:    "hint",
-      }];
-      setMessages(nextMessages);
+      const assistantMsg = { role: "assistant", content: data.response, type: "hint" };
+      const finalMsgs = [...updated, assistantMsg];
+      setMessages(finalMsgs);
+      setBackendStatus("online");
 
-      // Persist to Supabase
-      if (onPersistSession && data.session_id) {
-        onPersistSession({
-          session_id: data.session_id,
-          topic:       data.student_profile?.topic || "Unknown",
-          difficulty:  data.difficulty || difficulty,
-          hint_level:  data.hint_level || 0,
-          messages:    nextMessages.map(({ role, content }) => ({ role, content })),
-          is_solved:   false,
-        });
-      }
+      persist(data.session_id, finalMsgs, data.hint_level ?? hintLevel, solutionRevealed,
+              data.student_profile?.topic, data.difficulty);
 
       // Track in sidebar
       setSessionHistory((prev) => {
@@ -179,19 +230,17 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
     } catch (err) {
       setMessages([...updated, {
         role:    "assistant",
-        content: `❌ ${err.message || "Could not connect to backend. Make sure uvicorn is running on port 8000."}`,
+        content: `❌ ${networkMessage(err)}`,
         isError: true,
       }]);
+      if (err instanceof TypeError) setBackendStatus("no-ollama");
     }
     setLoading(false);
   }
 
   // ── NEXT HINT → POST /next-hint ─────────────────────────────────────────────
   async function requestNextHint() {
-    if (!sessionId) {
-      alert("Please ask a question first before requesting hints.");
-      return;
-    }
+    if (!sessionId || loading) return;
     setLoading(true);
     const nextLevel = Math.min(hintLevel + 1, MAX_HINTS);
     const isFinal   = nextLevel >= MAX_HINTS;
@@ -209,31 +258,38 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
     try {
       const res = await fetch(`${BACKEND_URL}/next-hint`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId }),
+        headers: JSON_HEADERS,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        body: JSON.stringify({
+          session_id: sessionId,
+          difficulty,
+          history:    toApiMessages(messages).slice(-12),
+          hint_level: hintLevel,
+        }),
       });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Backend error");
-      }
-
+      if (!res.ok) throw new Error(await readError(res));
       const data = await res.json();
+
       setHintLevel(data.hint_level);
       if (data.is_final) setSolutionRevealed(true);
+      if (data.student_profile) setStudentProfile(data.student_profile);
 
-      setMessages([...updated, {
+      const finalMsgs = [...updated, {
         role:       "assistant",
         content:    data.response,
         isSolution: data.is_final,
         hintStage:  data.hint_stage,
         type:       data.is_final ? "solution" : "hint",
-      }]);
+      }];
+      setMessages(finalMsgs);
+      persist(sessionId, finalMsgs, data.hint_level, !!data.is_final,
+              data.student_profile?.topic || studentProfile?.topic, difficulty);
 
     } catch (err) {
-      setMessages([...updated, {
+      // drop the optimistic "[Stage n]" bubble so the UI and the hint counter stay in sync
+      setMessages([...messages, {
         role:    "assistant",
-        content: `❌ ${err.message || "Backend error on next-hint."}`,
+        content: `❌ ${networkMessage(err)}`,
         isError: true,
       }]);
     }
@@ -246,11 +302,11 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
       try {
         await fetch(`${BACKEND_URL}/reset`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: JSON_HEADERS,
           body: JSON.stringify({ session_id: sessionId }),
         });
-      } catch {
-        // Ignore reset network errors
+      } catch (e) {
+        console.debug("reset: backend not reachable, clearing locally", e);
       }
     }
     setMessages([]);
@@ -260,6 +316,24 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
     setShowWelcome(true);
     setSessionId(null);
     setStudentProfile(null);
+  }
+
+  // ── Open a past session from the sidebar ────────────────────────────────────
+  function openSession(item) {
+    const row = item.row;
+    if (!row || !Array.isArray(row.messages) || row.messages.length === 0) return;
+    const level = row.hint_level || 0;
+    setMessages(row.messages.map((m) => ({
+      ...m,
+      type: m.role === "assistant" ? "hint" : undefined,
+      isSolution: m.role === "assistant" && level >= MAX_HINTS && m === row.messages[row.messages.length - 1],
+    })));
+    setSessionId(row.id);
+    setHintLevel(level);
+    setSolutionRevealed(!!row.is_solved || level >= MAX_HINTS);
+    setDifficulty(row.difficulty || "intermediate");
+    setStudentProfile(null);
+    setShowWelcome(false);
   }
 
   function handleKey(e) {
@@ -276,7 +350,6 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
       <style>{`
         *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
         html, body, #root { width: 100% !important; height: 100% !important; overflow: hidden !important; background: #080808 !important; }
-        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&family=Syne:wght@700;800&display=swap');
         ::-webkit-scrollbar { width: 3px; }
         ::-webkit-scrollbar-track { background: transparent; }
         ::-webkit-scrollbar-thumb { background: rgba(74,222,128,0.15); border-radius: 2px; }
@@ -309,9 +382,13 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
             </div>
             {/* Backend status indicator */}
             <div style={{ display:"flex", alignItems:"center", gap:5, padding:"2px 10px", border:`1px solid ${backendStatus === "online" ? "rgba(74,222,128,0.14)" : "rgba(248,113,113,0.3)"}`, borderRadius:20 }}>
-              <span style={{ width:5, height:5, borderRadius:"50%", background: backendStatus === "online" ? "#4ade80" : backendStatus === "offline" ? "#f87171" : "#facc15", animation:"blink 2.5s infinite", display:"inline-block" }} />
+              <span style={{ width:5, height:5, borderRadius:"50%", background: backendStatus === "online" ? "#4ade80" : backendStatus === "checking" ? "#facc15" : "#f87171", animation:"blink 2.5s infinite", display:"inline-block" }} />
               <span style={{ fontSize:9, color: backendStatus === "online" ? "rgba(74,222,128,0.5)" : "rgba(248,113,113,0.7)", letterSpacing:"0.1em" }}>
-                {backendStatus === "online" ? "BACKEND ONLINE" : backendStatus === "offline" ? "BACKEND OFFLINE" : "CHECKING..."}
+                {backendStatus === "online" ? "BACKEND ONLINE"
+                  : backendStatus === "offline" ? "BACKEND OFFLINE"
+                  : backendStatus === "no-ollama" ? "OLLAMA OFFLINE"
+                  : backendStatus === "no-model" ? "MODEL NOT INSTALLED"
+                  : "CHECKING..."}
               </span>
             </div>
           </div>
@@ -364,7 +441,7 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
                 {allSessions.length === 0 ? (
                   <div style={{ padding:"24px 14px", fontSize:11, color:"rgba(255,255,255,0.16)", textAlign:"center", lineHeight:1.7 }}>No sessions yet.<br/>Ask your first question.</div>
                 ) : allSessions.map((s) => (
-                  <div key={s.id} className="sidebar-row" style={{ padding:"10px 14px", borderBottom:"1px solid rgba(255,255,255,0.03)", cursor:"pointer", transition:"background 0.15s" }}>
+                  <div key={s.id} className="sidebar-row" onClick={() => openSession(s)} style={{ padding:"10px 14px", borderBottom:"1px solid rgba(255,255,255,0.03)", cursor:"pointer", transition:"background 0.15s" }}>
                     <div style={{ fontSize:11, color:"rgba(255,255,255,0.6)", marginBottom:4, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>{s.preview}…</div>
                     <div style={{ display:"flex", justifyContent:"space-between", fontSize:9 }}>
                       <span style={{ color: DIFFICULTY_CONFIG[s.difficulty]?.color }}>{s.difficulty}</span>
@@ -440,12 +517,23 @@ export default function SocraticTutor({ user, dbSessions = [], onPersistSession,
             <div style={{ flex:1, overflowY:"auto", overflowX:"hidden" }}>
               <div style={{ maxWidth:780, margin:"0 auto", padding:"28px 28px 8px", width:"100%" }}>
 
-                {/* Backend offline warning */}
-                {backendStatus === "offline" && (
-                  <div style={{ padding:"12px 16px", background:"rgba(248,113,113,0.06)", border:"1px solid rgba(248,113,113,0.25)", borderRadius:8, marginBottom:20, fontSize:12, color:"#fca5a5", lineHeight:1.6 }}>
-                    ⚠️ <strong>Backend is offline.</strong> Make sure you run:<br/>
-                    <code style={{ fontSize:11, color:"#f87171" }}>uvicorn backend_main:app --reload --port 8000</code><br/>
-                    Also make sure <code style={{ fontSize:11, color:"#f87171" }}>ollama serve</code> is running.
+                {/* Backend / Ollama problems */}
+                {["offline", "no-ollama", "no-model"].includes(backendStatus) && (
+                  <div style={{ padding:"12px 16px", background:"rgba(248,113,113,0.06)", border:"1px solid rgba(248,113,113,0.25)", borderRadius:8, marginBottom:20, fontSize:12, color:"#fca5a5", lineHeight:1.7 }}>
+                    {backendStatus === "offline" && (<>
+                      ⚠️ <strong>Backend is offline.</strong> From the <code>backend/</code> folder run:<br/>
+                      <code style={{ fontSize:11, color:"#f87171" }}>uvicorn backend_main:app --reload --port 8000</code>
+                    </>)}
+                    {backendStatus === "no-ollama" && (<>
+                      ⚠️ <strong>Ollama isn't running.</strong> Start it with <code style={{ fontSize:11, color:"#f87171" }}>ollama serve</code> (or open the Ollama app).
+                    </>)}
+                    {backendStatus === "no-model" && (<>
+                      ⚠️ <strong>The tutor model isn't installed in Ollama.</strong> Create it with:<br/>
+                      <code style={{ fontSize:11, color:"#f87171" }}>ollama create socratic-tutor -f training/Modelfile</code>
+                    </>)}
+                    <div style={{ marginTop:8 }}>
+                      <button onClick={checkBackend} style={{ background:"none", border:"1px solid rgba(248,113,113,0.35)", borderRadius:5, color:"#f87171", fontSize:10, padding:"3px 10px", cursor:"pointer", fontFamily:"inherit" }}>Re-check</button>
+                    </div>
                   </div>
                 )}
 
